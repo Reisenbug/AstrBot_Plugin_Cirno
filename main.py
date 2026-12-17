@@ -133,6 +133,7 @@ class Main(Star):
         self._dirty: set[str] = set()
         self._flush_task: asyncio.Task | None = None
         self._diag_task: asyncio.Task | None = None
+        self._embedding_task: asyncio.Task | None = None
         self._session_last_seen: dict[str, float] = {}  # umo -> 最后收到消息时间
         self._last_replied_to: dict[str, tuple[str, str]] = {}  # umo -> (qq, 名字)，她最近回应的人
         self._last_seen: dict[str, float] = {}  # qq -> 上次说话时间，久别重逢用
@@ -243,10 +244,13 @@ class Main(Star):
                     providers = self.context.get_all_embedding_providers()
                     pid = _mem_cfg.get("embedding_provider_id", "")
                     ep = next((p for p in providers if p.meta().id == pid), None) if pid else None
-                    if ep is None and providers:
+                    if not pid and providers:
                         ep = providers[0]
                     if ep:
                         self.recall_memory.set_embed_provider(ep)
+                        self._embedding_task = self._spawn(
+                            self.recall_memory.backfill_vectors(), "backfill_vectors"
+                        )
                         logger.info(f"[琪露诺] Embedding 检索已启用: {ep.meta().id}")
                     else:
                         logger.warning("[琪露诺] 未找到 Embedding Provider，降级到关键词检索")
@@ -3202,6 +3206,9 @@ class Main(Star):
             self._flush_task.cancel()
         if self._diag_task and not self._diag_task.done():
             self._diag_task.cancel()
+        if self._embedding_task:
+            self._embedding_task.cancel()
+            await asyncio.gather(self._embedding_task, return_exceptions=True)
         await self.put_kv_data("state_data", self.state_manager.to_dict())
         await self.put_kv_data("mood_data", self.mood_manager.to_dict())
         await self.put_kv_data("promises", self.promises.to_list())

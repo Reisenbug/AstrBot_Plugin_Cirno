@@ -8,6 +8,8 @@ import jieba.posseg as pseg
 
 from astrbot.api import logger
 
+MIN_RECALL_COSINE = 0.38
+
 _TOUHOU_WORDS = [
     "琪露诺", "大妖精", "雾之湖", "符卡", "幻想乡", "博丽灵梦", "雾雨魔理沙",
     "红魔馆", "永远亭", "命莲寺", "神灵庙", "冰之妖精", "冰魔法", "冰弹幕",
@@ -84,6 +86,8 @@ def extract_keywords(text: str) -> list[str]:
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
+    if len(a) != len(b):
+        return 0.0
     dot = sum(x * y for x, y in zip(a, b))
     na = sum(x * x for x in a) ** 0.5
     nb = sum(x * x for x in b) ** 0.5
@@ -126,6 +130,7 @@ class RecallMemory:
         self._llm_generate = None
         self._compress_lock = asyncio.Lock()
         self._embed_provider = None
+        self._vec_source = None
 
     def set_key_event_callback(self, callback):
         self._key_event_callback = callback
@@ -134,7 +139,30 @@ class RecallMemory:
         self._llm_generate = llm_generate
 
     def set_embed_provider(self, provider):
+        config = provider.provider_config
+        self._vec_source = [provider.meta().id, config.get("embedding_model"), provider.get_dim()]
         self._embed_provider = provider
+
+    def _has_vector(self, entry: dict) -> bool:
+        return bool(entry.get("vec")) and entry.get("vec_source") == self._vec_source
+
+    async def backfill_vectors(self):
+        pending = [e for e in self._summaries if e.get("text") and not self._has_vector(e)]
+        for start in range(0, len(pending), 16):
+            batch = pending[start:start + 16]
+            try:
+                vectors = await self._embed_provider.get_embeddings([e["text"] for e in batch])
+                if len(vectors) != len(batch) or not all(vectors):
+                    raise ValueError("incomplete embedding batch")
+            except Exception as exc:
+                logger.warning(f"回忆向量补建失败，保留关键词检索，下次加载重试：{type(exc).__name__}")
+                return
+            async with self._compress_lock:
+                for entry, vector in zip(batch, vectors):
+                    entry.update(vec=vector, vec_source=self._vec_source)
+                await self._plugin.put_kv_data("recall_summaries", self._summaries)
+        if pending:
+            logger.info(f"回忆向量已补建 {len(pending)} 条")
 
     async def load(self):
         raw = await self._plugin.get_kv_data("recall_summaries", None)
@@ -301,7 +329,7 @@ class RecallMemory:
             try:
                 vec = await self._embed_provider.get_embedding(summary_text)
             except Exception as e:
-                logger.warning(f"回忆记忆：embedding 生成失败: {e}")
+                logger.warning(f"回忆记忆：embedding 生成失败: {type(e).__name__}")
 
         gids = {e.get("gid", "") for e in batch if e.get("gid")}
         group_id = gids.pop() if len(gids) == 1 else ""
@@ -319,6 +347,7 @@ class RecallMemory:
             "users": list(users),
             "names": names_snapshot,
             "vec": vec,
+            "vec_source": self._vec_source,
             "gid": group_id,
             "score": 1.0,
             "score_ts": ts_max,
@@ -544,7 +573,11 @@ class RecallMemory:
                 bm25_scored.append((score, entry))
         bm25_scored.sort(key=lambda x: x[0], reverse=True)
 
-        if not self._embed_provider:
+        candidates = [
+            e for e in all_entries
+            if self._has_vector(e) and self._group_factor(e, current_user_id, current_group_id) > 0
+        ]
+        if not self._embed_provider or not candidates:
             bm25_scored = self._apply_diversity(bm25_scored)
             if current_user_id:
                 results = self._user_first_merge(bm25_scored, current_user_id, top_k)
@@ -557,27 +590,21 @@ class RecallMemory:
         try:
             query_vec = await self._embed_provider.get_embedding(query)
         except Exception as e:
-            logger.warning(f"回忆记忆：query embedding 失败，降级到BM25: {e}")
-            return [e for _, e in bm25_scored[:top_k]]
+            logger.warning(f"回忆向量查询失败，降级到BM25: {type(e).__name__}")
+            return self.search(query, current_user_id, top_k, current_group_id)
 
         vec_scored: list[tuple[float, dict]] = []
-        for entry in all_entries:
-            vec = entry.get("vec")
-            if not vec:
+        for entry in candidates:
+            cosine = _cosine(query_vec, entry["vec"])
+            if not math.isfinite(cosine) or cosine < MIN_RECALL_COSINE:
                 continue
-            cosine = _cosine(query_vec, vec)
             age_hours = (now - entry.get("ts", now)) / 3600
             time_decay = math.exp(-age_hours / (24 * 7))
             user_bonus = 0.2 if current_user_id and current_user_id in entry.get("users", []) else 0.0
             group_factor = self._group_factor(entry, current_user_id, current_group_id)
-            if group_factor <= 0:
-                continue
             score = (cosine * 0.6 + time_decay * 0.2 + user_bonus * 0.2) * group_factor
             vec_scored.append((score, entry))
         vec_scored.sort(key=lambda x: x[0], reverse=True)
-
-        if not vec_scored:
-            return [e for _, e in bm25_scored[:top_k]]
 
         # RRF fusion (k=60, vector_weight=0.7, bm25_weight=0.3)
         RRF_K = 60
