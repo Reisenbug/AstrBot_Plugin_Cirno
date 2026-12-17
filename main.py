@@ -21,6 +21,7 @@ from astrbot.core.star.filter.command import GreedyStr
 from .emotion import EmotionManager
 from .judgment import Judgment
 from .decisions import CirnoDecisions
+from .group_image import ViewGroupImage
 from .usage import Usage
 from .core_memory import CoreMemory
 from .jargon_filter import JargonStatisticalFilter
@@ -897,6 +898,10 @@ class Main(Star):
         req.system_prompt = (req.system_prompt or "").replace(
             "生气就嚷嚷", "生气时有时会嚷嚷，有时会闷着，或只对亲近的人漏出一点不快", 1
         )
+        if (not is_private and req.func_tool and req.func_tool.get_tool("get_group_message_history")
+                and event.get_platform_name() == "aiocqhttp"):
+            req.func_tool.add_tool(ViewGroupImage())
+            req.system_prompt += "\n需要辨认群里之前发的图时，先用 view_group_image 看图。[Image] 只是占位符。"
         _snap("persona基底")
         req.system_prompt += PERSONA_CONTEXT
         _snap("人格")
