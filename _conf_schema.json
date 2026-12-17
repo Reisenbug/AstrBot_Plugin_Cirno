@@ -71,14 +71,14 @@
         "type": "float",
         "condition": {"enable": true, "interject": true},
         "default": 0.3,
-        "hint": "0 到 1。默认 30% 模型概率 + 70% 框架随机结果（中为 1，未中为 0），再随机决定是否开口。"
+        "hint": "0 使用框架原逻辑。提及本人和直接接话时权重放大 2.5 倍，最高 1。普通闲聊只保留框架随机部分，打扰风险越高越少开口。"
       },
       "cooldown": {
         "description": "同群插嘴冷却（秒）",
         "type": "int",
         "condition": {"enable": true, "interject": true},
         "default": 60,
-        "hint": "0 表示不冷却，不影响 @ 和主动唤醒。"
+        "hint": "明确提及和直接接话可跳过普通冷却。主动插嘴至少间隔 3 秒，同一人连续发言等 1.2 秒合并。不影响 @ 和主动唤醒。"
       },
       "followup": {
         "description": "2 · 私聊补话与主动联系",

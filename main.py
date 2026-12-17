@@ -997,7 +997,14 @@ class Main(Star):
                 logger.warning("[琪露诺判断] 这轮没拿到判断，退回按群友字数定长度")
 
         # 6. 场景上下文（随机插嘴 / 私聊 / 普通）
-        if is_random_reply:
+        participation = event.get_extra("cirno_participation")
+        if is_random_reply and participation == "提及":
+            req.system_prompt += "\n你在旁边听见有人在议论你。"
+        elif is_random_reply and participation == "接话":
+            req.system_prompt += "\n对方正在接你刚才说的话。"
+        elif is_random_reply and participation == "兴趣":
+            req.system_prompt += "\n你在旁边听见了感兴趣的话题。"
+        elif is_random_reply:
             reply_directives.append(
                 "\n你不是被叫到的，是自己凑过来插嘴的。除非你判断对方是在说你，否则对方不是在和你说话。"
                 "有明确的好玩细节才接它，不要评价话题有没有意义，也不要强行扯到自己或冰雪。"
@@ -2022,6 +2029,16 @@ class Main(Star):
         return f"想发说说，但没发成（{result.get('msg', '出错了')}）。"
 
     @filter.after_message_sent()
+    async def remember_group_line(self, event: AstrMessageEvent):
+        if event.is_private_chat() or not self.decisions.enabled("interject"):
+            return
+        result = event.get_result()
+        if result and result.is_llm_result():
+            text = result.get_plain_text().strip()
+            if text:
+                self.decisions.last_reply[event.unified_msg_origin] = (time.monotonic(), text[:300])
+
+    @filter.after_message_sent()
     async def send_meme_after_reply(self, event: AstrMessageEvent):
         meme_path = event.get_extra("cirno_meme_path")
         if not meme_path:
@@ -2159,6 +2176,7 @@ class Main(Star):
         if not self.decisions.enabled("interject") or not self.decisions.weight:
             return
         if event.is_at_or_wake_command:
+            self.decisions.pending.pop((event.unified_msg_origin, str(event.get_sender_id())), None)
             return
         builtin = self.context.get_registered_star("astrbot")
         group = getattr(getattr(builtin, "star_cls", None), "group_chat_context", None)

@@ -41,7 +41,9 @@ class CirnoDecisions:
         self.weight = min(1.0, max(0.0, float(settings.get("weight", 0.3))))
         self.cooldown = max(0, int(settings.get("cooldown", 60)))
         self.next_reply = {}
-        self.busy = set()
+        self.pending = {}
+        self.last_reply = {}
+        self.last_attempt = {}
         self.group_context = None
 
     def enabled(self, feature):
@@ -283,54 +285,89 @@ class CirnoDecisions:
         group_context.need_active_reply = weighted
 
     def detach(self):
+        self.pending.clear()
         if self.group_context and self.group_context.need_active_reply is self.wrapper:
             self.group_context.need_active_reply = self.original
         self.group_context = None
 
+    def participation(self, scores, rolled, cooling):
+        desire = scores["desire"]
+        about = scores["about_me"]
+        continuation = scores["continuation"]
+        if max(about, continuation) >= 0.7:
+            if about >= continuation:
+                kind = "提及"
+                target = 0.75 + 0.2 * desire
+            else:
+                kind = "接话"
+                target = 0.6 + 0.3 * desire
+            weight = min(1.0, self.weight * 2.5)
+        elif cooling:
+            return "冷却", 0.0
+        elif scores["interest"] >= 0.65:
+            kind = "兴趣"
+            target = scores["interest"] * (0.25 + 0.625 * desire)
+            weight = self.weight
+        else:
+            kind, target, weight = "闲聊", 0.0, self.weight
+        chance = weight * target + (1 - weight) * (rolled and not cooling)
+        return kind, chance * (1 - scores["intrusion"])
+
     async def interject(self, event, rolled, records):
         umo = event.unified_msg_origin
         uid = str(event.get_sender_id())
-        if (
-            umo in self.busy
-            or time.monotonic() < self.next_reply.get(umo, 0)
-            or self.plugin.quiet.is_muted(umo, uid)
-        ):
+        key = (umo, uid)
+        if self.plugin.quiet.is_muted(umo, uid):
             return False
-        self.busy.add(umo)
+        text = (event.message_str or "").strip()
+        if not text and not rolled:
+            return False
+        batch = self.pending.get(key, [])[-4:] + [text[:500]]
+        self.pending[key] = batch
         try:
+            await asyncio.sleep(1.2)
+            if self.pending.get(key) is not batch:
+                return False
             state = self.state(uid)
-            state.update(
-                {
-                    "最近群聊": [line[:200] for line in list(records)[-6:]],
-                    "发言人": event.get_sender_name(),
-                    "当前消息": (event.message_str or "")[:500],
-                }
+            state.update({
+                "最近群聊": [line[:200] for line in list(records)[-6:]],
+                "发言人": event.get_sender_name(),
+                "当前消息": "\n".join(batch),
+            })
+            last = self.last_reply.get(umo)
+            if last and time.monotonic() - last[0] < 180:
+                state["琪露诺上一句"] = last[1]
+            scores = await self.ask("interject", {
+                "about_me": "当前发言人在谈论、评价或直接叫琪露诺本人吗？结合上下文辨认⑨、冰精等昵称，普通数字、转述和叫别人不算。",
+                "continuation": "当前消息在回答、追问或接琪露诺上一句的玩笑吗？只看话题相同不算，缺少依据选否。",
+                "interest": "话题和琪露诺的兴趣或经历有具体联系，或有她适合参与的公开邀请吗？",
+                "desire": "结合心情、状态、关系和话题，琪露诺自己想接这句话吗？",
+                "intrusion": "此刻开口会打扰别人吗？考虑对话是否排他、是否要求安静。没被@本身不算打扰。",
+            }, state) if any(batch) else None
+            if self.pending.get(key) is not batch or self.plugin.quiet.is_muted(umo, uid):
+                return False
+            now = time.monotonic()
+            cooling = now < self.next_reply.get(umo, 0)
+            if scores is None:
+                kind, chance = "回退", float(rolled and not cooling)
+            else:
+                if "琪露诺上一句" not in state:
+                    scores["continuation"] = 0
+                kind, chance = self.participation(scores, rolled, cooling)
+            if now < self.last_attempt.get(umo, 0):
+                kind, chance = "防连发", 0.0
+            accept = chance >= 1 or (chance > 0 and random.random() < chance)
+            if scores and self.usage:
+                self.usage.add("interject", 尝试=int(accept), **{kind: 1})
+            logger.info(
+                f"[琪露诺插嘴] 情境={kind} 合并={len(batch)} 评分={scores} "
+                f"随机={int(rolled)} 概率={chance:.2f} 开口={accept}"
             )
-            result = (
-                await self.ask(
-                    "interject",
-                    {
-                        "direct": "当前消息是否有明确证据在说琪露诺本人、接她上句、向她发出挑战或邀请，或提到她独有的经历和兴趣（冻青蛙、雾之湖、妖精）？叫别人、无指向的问候、生活琐事、笑声和通知都选否。",
-                        "open": "大家正在公开找人一起玩、抛出有具体内容的玩笑或征求全群意见，而且琪露诺有合适的切入点吗？单纯陈述、笑声、转述和一对一对话都选否。",
-                        "want": "结合心情、状态和对发言人的印象，琪露诺此刻想加入当前话题吗？",
-                    },
-                    state,
-                )
-                if (event.message_str or "").strip()
-                else None
-            )
-            accept = rolled
-            if result is not None:
-                interest = max(result["direct"], 0.5 * result["open"]) * result["want"]
-                chance = self.weight * interest + (1 - self.weight) * rolled
-                accept = random.random() < chance
-                if self.usage:
-                    self.usage.add("interject", 尝试=int(accept))
-                logger.info(
-                    f"[琪露诺插嘴] 模型={interest:.2f} 随机={int(rolled)} 综合={chance:.2f} 开口={accept}"
-                )
             if accept:
-                self.next_reply[umo] = time.monotonic() + self.cooldown
+                self.last_attempt[umo] = now + 3
+                self.next_reply[umo] = now + self.cooldown
+                event.set_extra("cirno_participation", kind)
             return accept
         finally:
-            self.busy.discard(umo)
+            if self.pending.get(key) is batch:
+                del self.pending[key]

@@ -57,7 +57,8 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         p.decisions = self.d = CirnoDecisions(p, self.config)
         self.ask = p.context.decision.ask
         self.ask.return_value = {
-            key: NS(probability=1) for key in ("direct", "open", "want")
+            key: NS(probability=float(key in ("about_me", "desire")))
+            for key in ("about_me", "continuation", "interest", "desire", "intrusion")
         }
         extras = {}
         self.event = NS(
@@ -77,11 +78,12 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         original = self.group.need_active_reply
         await self.plugin._prepare_interjection(self.event)
         await self.plugin._prepare_interjection(self.event)
-        with patch("random.random", side_effect=[0.7, 0.31, 0.7, 0.29, 0]):
+        with patch("random.random", side_effect=[0.7, 0.73, 0.7, 0.70, 0]):
             self.assertFalse(await self.group.need_active_reply(self.event))
             self.assertTrue(await self.group.need_active_reply(self.event))
+            self.assertEqual(self.event.get_extra("cirno_participation"), "提及")
             self.assertFalse(await self.group.need_active_reply(self.event))
-        self.assertEqual(self.ask.await_count, 2)
+        self.assertEqual(self.ask.await_count, 3)
         self.assertEqual(self.ask.await_args.kwargs["provider_id"], "test")
         self.d.detach()
         self.assertEqual(self.group.need_active_reply, original)
@@ -102,12 +104,40 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_simultaneous_messages_do_not_both_trigger(self):
         await self.plugin._prepare_interjection(self.event)
+        second = NS(**vars(self.event))
+        second.message_str = "再来一局"
         with patch("random.random", return_value=0):
             replies = await asyncio.gather(
-                *(self.group.need_active_reply(self.event) for _ in range(2))
+                self.group.need_active_reply(self.event), self.group.need_active_reply(second)
             )
-        self.assertEqual(sum(replies), 1)
+        self.assertEqual(replies, [False, True])
         self.ask.assert_awaited_once()
+        self.assertEqual(self.ask.await_args.args[1]["当前消息"], "谁敢来比赛？\n再来一局")
+
+    def test_situations(self):
+        self.d.weight = 0.4
+        scores = dict(about_me=0, continuation=0, desire=1, intrusion=0, interest=0)
+        self.assertEqual(self.d.participation(scores, False, False), ("闲聊", 0))
+        self.assertEqual(self.d.participation(scores, True, False), ("闲聊", 0.6))
+        scores["interest"] = 1
+        self.assertAlmostEqual(self.d.participation(scores, False, False)[1], 0.35)
+        self.assertEqual(self.d.participation(scores, True, True), ("冷却", 0))
+        scores["about_me"] = 1
+        self.assertEqual(self.d.participation(scores, False, True), ("提及", 0.95))
+        scores["intrusion"] = 1
+        self.assertEqual(self.d.participation(scores, True, True)[1], 0)
+
+    async def test_continuation_uses_only_sent_group_text(self):
+        self.event.is_private_chat = lambda: False
+        self.event.get_result = lambda: NS(is_llm_result=lambda: True, get_plain_text=lambda: "谁来？")
+        await self.plugin.remember_group_line(self.event)
+        self.ask.return_value["about_me"].probability = 0
+        self.ask.return_value["continuation"].probability = 1
+        self.d.next_reply[self.event.unified_msg_origin] = time.monotonic() + 60
+        with patch("random.random", return_value=0.2):
+            self.assertTrue(await self.d.interject(self.event, False, []))
+        self.assertEqual(self.ask.await_args.args[1]["琪露诺上一句"], "谁来？")
+        self.assertEqual(self.event.get_extra("cirno_participation"), "接话")
 
     async def test_disabled_by_default(self):
         schema = json.loads(Path(__file__).with_name("_conf_schema.json").read_text())
