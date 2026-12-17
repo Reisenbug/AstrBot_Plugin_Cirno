@@ -90,43 +90,8 @@
       }
     }
   },
-  "proactive_settings": {
-    "description": "主动发言设置",
-    "type": "object",
-    "items": {
-      "enable": {
-        "description": "启用主动发言",
-        "type": "bool",
-        "default": true,
-        "hint": "与 AstrBot 的「会话隔离」功能冲突，开启会话隔离时请关闭此选项"
-      },
-      "check_interval_minutes": {
-        "description": "检查间隔（分钟）",
-        "type": "int",
-        "default": 10,
-        "hint": "每隔多少分钟检查一次是否主动发言"
-      },
-      "cooldown_seconds": {
-        "description": "发言冷却时间（秒）",
-        "type": "int",
-        "default": 2700,
-        "hint": "两次主动发言之间的最短间隔，默认2700秒（45分钟）"
-      },
-      "base_chance": {
-        "description": "基础发言概率",
-        "type": "float",
-        "default": 0.15,
-        "hint": "每次检查时主动发言的概率，0-1之间"
-      },
-      "proactive_system_prompt_suffix": {
-        "description": "主动发言时的额外提示",
-        "type": "text",
-        "default": "请用琪露诺的语气，简短地说一两句话。不要太长，像是在群里随口说的。"
-      }
-    }
-  },
   "group_sessions": {
-    "description": "主动发言目标群聊 session 列表",
+    "description": "群聊会话列表（用于管理员重置全部群）",
     "type": "text",
     "default": "",
     "hint": "每行一个 session，格式为 平台ID:GroupMessage:群号。例如 chatbot1(aiocqhttp):GroupMessage:123456。也会自动收集群聊中触发过bot的session。"
@@ -229,7 +194,7 @@
         "description": "启用自动发说说",
         "type": "bool",
         "default": false,
-        "hint": "开启后琪露诺会概率性地发QQ说说，超过1天未发时开始有概率触发，最高30%/次"
+        "hint": "每十分钟检查一次，距上次发布至少一天才有机会发说说，单次概率最高 1.5%。"
       }
     }
   },
@@ -246,7 +211,7 @@
         "description": "目标用户列表",
         "type": "text",
         "default": "",
-        "hint": "每行一个，格式：平台session:QQ号，例如 chatbot1(aiocqhttp):FriendMessage:123456789。可在「琪露诺状态」命令中查看当前平台ID。"
+        "hint": "每行一个完整私聊会话，格式为 平台ID:FriendMessage:用户ID。每十分钟检查一次，同一次空闲期间只主动联系一次。"
       },
       "min_idle_hours": {
         "description": "最短空闲时间（小时）",

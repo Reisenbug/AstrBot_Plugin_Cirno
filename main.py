@@ -61,15 +61,12 @@ class Main(Star):
         self._relation_tasks: dict[str, asyncio.Task] = {}
 
         state_cfg = config.get("state_settings", {})
-        proactive_cfg = config.get("proactive_settings", {})
         memory_cfg = config.get("memory_settings", {})
 
         self.state_manager = CirnoStateManager(
             min_state_duration=state_cfg.get("min_state_duration", 1800),
             transition_rate=state_cfg.get("transition_rate", 0.05),
             max_transition_chance=state_cfg.get("max_transition_chance", 0.3),
-            proactive_cooldown=proactive_cfg.get("cooldown_seconds", 2700),
-            proactive_base_chance=proactive_cfg.get("base_chance", 0.15),
             enable_season=state_cfg.get("enable_season", True),
         )
         self.mood_manager = CirnoMoodManager()
@@ -109,7 +106,7 @@ class Main(Star):
         )
 
         self._group_sessions: set[str] = set()
-        self._cron_job_id: str | None = None
+        self._scheduled_jobs: dict[str, str] = {}
         self._daily_profile_cron_id: str | None = None
         self._daily_profile_group = str(
             memory_cfg.get("daily_profile_group", "") or ""
@@ -159,18 +156,7 @@ class Main(Star):
 
         private_cfg = config.get("private_chat_settings", {})
         self._enable_private_proactive = private_cfg.get("enable", False)
-        self._private_targets: list[dict] = []
-        if self._enable_private_proactive:
-            for line in private_cfg.get("targets", "").strip().splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                parts = line.rsplit(":", 1)
-                if len(parts) == 2:
-                    self._private_targets.append({
-                        "session": parts[0].strip(),
-                        "user_id": parts[1].strip(),
-                    })
+        self._private_targets = self._parse_private_targets(private_cfg.get("targets", ""))
         self._private_min_idle = private_cfg.get("min_idle_hours", 24) * 3600
 
     async def initialize(self):
@@ -269,23 +255,11 @@ class Main(Star):
                 + ", ".join(f"{k}={v}" for k, v in stats.items())
             )
 
-        proactive_cfg = self.config.get("proactive_settings", {})
-        if proactive_cfg.get("enable", True):
-            interval = max(1, int(proactive_cfg.get("check_interval_minutes", 10)))
-            job = await self.context.cron_manager.add_basic_job(
-                name="cirno_proactive_check",
-                cron_expression=f"*/{interval} * * * *",
-                handler=self._proactive_check,
-                description="琪露诺主动发言检查",
-            )
-            self._cron_job_id = job.job_id
-            logger.info(
-                f"琪露诺主动发言 cron job 已注册，间隔 {interval} 分钟"
-            )
-
         saved_qzone_ts = await self.get_kv_data("qzone_last_post_ts", None)
         if saved_qzone_ts:
             self._qzone_last_post_ts = float(saved_qzone_ts)
+
+        await self._register_scheduled_jobs()
 
         if self._enable_core_memory:
             daily_job = await self.context.cron_manager.add_basic_job(
@@ -828,7 +802,6 @@ class Main(Star):
         bot = getattr(event, "bot", None)
         if bot:
             self._cached_bot = bot
-        self.state_manager.on_user_interaction()
         transitioned = self.state_manager.maybe_transition()
         if transitioned:
             self.mark_dirty("state")
@@ -2230,23 +2203,38 @@ class Main(Star):
         except Exception as e:
             logger.debug(f"[天气] 获取失败: {e}")
 
-    async def _proactive_check(self):
-        await self._fetch_weather()
-        self.state_manager.maybe_transition()
-        topic = self.state_manager.should_speak_proactively()
-        if topic:
-            await self.put_kv_data("state_data", self.state_manager.to_dict())
-            for session_str in list(self._group_sessions):
-                try:
-                    await self._send_proactive_to_group(session_str, topic)
-                except Exception as e:
-                    logger.error(f"主动发言发送失败 ({session_str}): {e}")
+    @staticmethod
+    def _parse_private_targets(targets: str) -> dict[str, str]:
+        sessions = {}
+        for line in targets.splitlines():
+            platform, _, rest = line.strip().partition(":FriendMessage:")
+            platform = platform.removesuffix("(aiocqhttp)")
+            if platform and rest and ":" not in platform and ":" not in rest:
+                sessions[f"{platform}:FriendMessage:{rest}"] = rest
+        return sessions
 
-        if self._enable_private_proactive and self._private_targets:
-            await self._proactive_private_check()
+    async def _register_scheduled_jobs(self):
+        for name, enabled, handler, label in (
+            ("private", self._enable_private_proactive and self._private_targets,
+             self._proactive_private_check, "主动私聊"),
+            ("qzone", self._enable_qzone_post, self._maybe_post_qzone, "空间动态"),
+        ):
+            if enabled and name not in self._scheduled_jobs:
+                job = await self.context.cron_manager.add_basic_job(
+                    name=f"cirno_{name}_check",
+                    cron_expression="*/10 * * * *",
+                    handler=handler,
+                    description=f"琪露诺{label}检查",
+                )
+                self._scheduled_jobs[name] = job.job_id
 
-        if self._enable_qzone_post and self._cached_bot:
-            await self._maybe_post_qzone()
+    async def _remove_scheduled_jobs(self):
+        for job_id in self._scheduled_jobs.values():
+            try:
+                await self.context.cron_manager.delete_job(job_id)
+            except Exception:
+                logger.exception("琪露诺定时任务移除失败")
+        self._scheduled_jobs.clear()
 
     _FAREWELL_KEYWORDS = ("晚安", "睡了", "睡觉", "再见", "拜拜", "拜了", "先这样", "明天见", "回见", "下次聊", "去忙", "byebye", "bye", "88", "撤了", "闪了", "下播")
 
@@ -2406,6 +2394,10 @@ class Main(Star):
         return text
 
     async def _maybe_post_qzone(self):
+        if not self._scheduled_jobs.get("private") and self.state_manager.maybe_transition():
+            self.mark_dirty("state")
+        if not self._cached_bot:
+            return
         now = time.time()
         days = (now - self._qzone_last_post_ts) / 86400
         if days < 1:
@@ -2513,19 +2505,22 @@ class Main(Star):
 
     async def _proactive_private_check(self):
         from .cirno_states import CIRNO_STATES
+        if self.state_manager.maybe_transition():
+            self.mark_dirty("state")
         cat = CIRNO_STATES.get(self.state_manager.current_state, {}).get("category", "")
         if cat in ("rest",):
             return
 
         now = time.time()
-        for target in self._private_targets:
-            user_id = target["user_id"]
-            session = target["session"]
-
-            # 检查最近互动时间
+        for session, user_id in self._private_targets.items():
             records = self.user_msg_store.get_recent(user_id, limit=1)
-            last_ts = records[0].get("ts", 0) if records else 0
+            if not records or self.quiet.is_muted(session, user_id):
+                continue
+            last_ts = max(records[0]["ts"], self._private_last_user_msg.get(user_id, 0))
             if now - last_ts < self._private_min_idle:
+                continue
+            key = f"private_last_contact:{session}"
+            if await self.get_kv_data(key, 0) >= last_ts:
                 continue
 
             # 只主动找有印象的人（核心记忆里写下过"感觉"的），陌生人不去打扰
@@ -2533,13 +2528,14 @@ class Main(Star):
             if not prof or not prof.get("relationship") or not self._feels_close(user_id):
                 continue
 
-            # 生成动机：从群聊最近话题或状态取
-            motivation = self._build_private_motivation(user_id)
             try:
-                await self._send_proactive_to_private(session, user_id, motivation)
-                logger.info(f"[琪露诺私聊] 主动发送给 {user_id}: {motivation[:30]}")
-            except Exception as e:
-                logger.error(f"[琪露诺私聊] 发送失败 ({session}): {e}")
+                await self._fetch_weather()
+                motivation = self._build_private_motivation(user_id)
+                if await self._send_proactive_to_private(session, user_id, motivation):
+                    await self.put_kv_data(key, now)
+                    logger.info("[琪露诺私聊] 已主动发送")
+            except Exception:
+                logger.exception("[琪露诺私聊] 主动发送失败")
 
     def _build_private_motivation(self, user_id: str) -> str:
         profile = self.core_memory.get_profile(user_id) if self._enable_core_memory else None
@@ -2616,81 +2612,11 @@ class Main(Star):
         text = resp.completion_text
         if self._enable_emotion:
             text, _, _ = self.emotion.extract_inner(text)
-
-        try:
-            msg = MessageChain().message(text)
-            await self.context.send_message(session_str, msg)
-        except Exception as e:
-            logger.error(f"[琪露诺私聊] 发送失败: {e}")
-
-    async def _send_proactive_to_group(self, session_str: str, topic: str):
-        try:
-            provider_id = await self.context.get_current_chat_provider_id(
-                session_str
-            )
-        except Exception:
-            provider_id = self._chat_provider_id(umo=session_str)
-            if not provider_id:
-                logger.warning("没有可用的 LLM Provider，跳过主动发言")
-                return
-
-        persona = await self.context.persona_manager.get_default_persona_v3(
-            umo=session_str
-        )
-        base_system_prompt = persona.get("prompt", "") if persona else ""
-
-        if self._enable_core_memory:
-            people_prompt = self.core_memory.build_people_prompt(topic)
-        else:
-            people_prompt = ""
-
-        proactive_cfg = self.config.get("proactive_settings", {})
-        suffix = proactive_cfg.get(
-            "proactive_system_prompt_suffix",
-            "请用琪露诺的语气，简短地说一两句话。不要太长，像是在群里随口说的。",
-        )
-
-        parts = [base_system_prompt]
-        parts.append(PERSONA_CONTEXT)
-        if people_prompt:
-            parts.append(people_prompt)
-        parts.append(self.state_manager.get_prompt_injection())
-        parts.append(RESPONSE_POLICY)
-        parts.append(suffix)
-        system_prompt = "\n".join(parts)
-
-        fake_user_msg = f"[系统：琪露诺现在想说点什么，她刚才的经历是：{topic}]"
-
-        try:
-            llm_resp = await self.context.llm_generate(
-                chat_provider_id=provider_id,
-                prompt=fake_user_msg,
-                system_prompt=system_prompt,
-            )
-        except Exception as e:
-            logger.error(f"主动发言 LLM 调用失败: {e}")
+        if not text or self.quiet.is_muted(session_str, user_id):
             return
-
-        if not llm_resp or not llm_resp.completion_text:
+        if time.time() - self._private_last_user_msg.get(user_id, 0) < self._private_min_idle:
             return
-
-        text = llm_resp.completion_text
-        if self._enable_emotion:
-            cleaned, _, _ = self.emotion.extract_inner(text)
-            text = cleaned
-
-        msg = MessageChain().message(text)
-        await self.context.send_message(session_str, msg)
-        logger.info(
-            f"琪露诺主动发言已发送到 {session_str}: "
-            f"{text[:50]}..."
-        )
-
-        if self._enable_meme:
-            meme_path = self.meme_selector.select(text)
-            if meme_path:
-                meme_msg = MessageChain(chain=[Image.fromFileSystem(meme_path)])
-                await self.context.send_message(session_str, meme_msg)
+        return await self.context.send_message(session_str, MessageChain().message(text))
 
     _POKE_COOLDOWN = 60  # seconds before poke streak resets
 
@@ -2897,11 +2823,9 @@ class Main(Star):
             f"当前状态: {info['state_label']} ({info['state_id']})",
             f"持续时间: {info['duration_hours']}h{info['duration_minutes']}m",
             f"季节: {info['season']}",
-            f"主动发言冷却剩余: {info['cooldown_minutes']}min",
-            f"无人回应计数: {info['ignored_count']}/3",
-            f"沉默模式: {'是' if info['silent'] else '否'}",
             f"已记录群聊: {len(self._group_sessions)}个",
-            f"Cron Job: {'已注册' if self._cron_job_id else '未注册'}",
+            f"定时私聊: {'已注册' if 'private' in self._scheduled_jobs else '未注册'}",
+            f"空间动态: {'已注册' if 'qzone' in self._scheduled_jobs else '未注册'}",
             f"核心记忆: {'启用' if self._enable_core_memory else '禁用'} ({self.core_memory.profile_count}人)",
             f"回忆记忆: {'启用' if self._enable_recall_memory else '禁用'}",
             f"情绪系统: {'启用' if self._enable_emotion else '禁用'}",
@@ -3274,11 +3198,7 @@ class Main(Star):
             await self.core_memory.save()
         if self._enable_recall_memory:
             await self.recall_memory.save()
-        if self._cron_job_id:
-            try:
-                await self.context.cron_manager.delete_job(self._cron_job_id)
-            except Exception:
-                pass
+        await self._remove_scheduled_jobs()
         if self._daily_profile_cron_id:
             try:
                 await self.context.cron_manager.delete_job(self._daily_profile_cron_id)

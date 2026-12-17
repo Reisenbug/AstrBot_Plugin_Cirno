@@ -172,6 +172,67 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.profile["social_scores"]["熟悉"], 0.05)
         self.plugin.mark_dirty.assert_called_once_with("core")
 
+    async def test_independent_schedules(self):
+        p = self.plugin
+        cron = p.context.cron_manager = NS(
+            add_basic_job=AsyncMock(side_effect=lambda **kw: NS(job_id=kw["name"])),
+            delete_job=AsyncMock(),
+        )
+        p._scheduled_jobs = {}
+        p._private_targets = {"demo:FriendMessage:A": "A"}
+        for private, qzone, expected in (
+            (False, False, set()),
+            (True, False, {"private"}),
+            (False, True, {"qzone"}),
+            (True, True, {"private", "qzone"}),
+        ):
+            p._enable_private_proactive = private
+            p._enable_qzone_post = qzone
+            await p._register_scheduled_jobs()
+            await p._register_scheduled_jobs()
+            self.assertEqual(set(p._scheduled_jobs), expected)
+            self.assertEqual(cron.add_basic_job.await_count, len(expected))
+            await p._remove_scheduled_jobs()
+            self.assertEqual(cron.delete_job.await_count, len(expected))
+            cron.add_basic_job.reset_mock()
+            cron.delete_job.reset_mock()
+
+    async def test_private_once_per_idle_period(self):
+        p = self.plugin
+        p._private_targets = p._parse_private_targets(
+            "demo(aiocqhttp):FriendMessage:A\ndemo:FriendMessage:A\ndemo:GroupMessage:G"
+        )
+        self.assertEqual(p._private_targets, {"demo:FriendMessage:A": "A"})
+        p.state_manager.maybe_transition = lambda: False
+        p.state_manager.get_prompt_injection = lambda: ""
+        p._private_min_idle = 3600
+        p._private_last_user_msg = {}
+        p._enable_emotion = False
+        p._fetch_weather = AsyncMock()
+        p._build_private_motivation = lambda uid: "一起玩"
+        p.core_memory.build_sender_prompt = lambda *args: ""
+        p.context.get_current_chat_provider_id = AsyncMock(return_value="demo")
+        p.context.persona_manager = NS(get_default_persona_v3=AsyncMock(return_value={}))
+        p.context.llm_generate = AsyncMock(return_value=NS(completion_text="去玩呀"))
+        p.context.send_message.return_value = True
+        saved = {}
+        p.put_kv_data = AsyncMock(side_effect=saved.__setitem__)
+        p.get_kv_data = AsyncMock(side_effect=saved.get)
+        records = [{"ts": time.time() - 7200}]
+        p.user_msg_store.get_recent = lambda uid, limit: records
+        p.quiet.is_muted = lambda *args: True
+        await p._proactive_private_check()
+        p.context.send_message.assert_not_awaited()
+        p.quiet.is_muted = lambda *args: False
+        await p._proactive_private_check()
+        await p._proactive_private_check()
+        p.context.send_message.assert_awaited_once()
+        self.assertEqual(p.context.send_message.await_args.args[0], "demo:FriendMessage:A")
+        with patch("time.time", return_value=time.time() + 9000):
+            records[0]["ts"] = time.time() - 4000
+            await p._proactive_private_check()
+        self.assertEqual(p.context.send_message.await_count, 2)
+
     async def test_memory_filter_and_fallback(self):
         self.config["memory"] = True
         memory = RecallMemory(self.plugin)
