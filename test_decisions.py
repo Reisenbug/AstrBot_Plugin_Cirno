@@ -28,6 +28,7 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         self.config = {"enable": True, "interject": True, "provider_id": "test"}
         self.profile = {"relationship": "认识很久，但总欺负我"}
         p = self.plugin = Main.__new__(Main)
+        p._active_targets = set()
         p.context = NS(
             decision=NS(ask=AsyncMock()),
             send_message=AsyncMock(),
@@ -122,7 +123,7 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
     async def test_private_followup_respects_new_message(self):
         self.config["followup"] = True
         p = self.plugin
-        p._private_last_user_msg = {"A": time.time()}
+        p._private_last_user_msg = {"private": time.time()}
         p._generate_private_followup = AsyncMock(return_value="等等")
         self.ask.return_value = {"more": NS(probability=0.95)}
         with patch("asyncio.sleep", new_callable=AsyncMock):
@@ -131,12 +132,42 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
             p.context.send_message.reset_mock()
 
             async def interrupted(*args, **kwargs):
-                p._private_last_user_msg["A"] = time.time() + 1
+                p._private_last_user_msg["private"] = time.time() + 1
                 return "等等"
 
             p._generate_private_followup.side_effect = interrupted
             await p._private_followup_flow("A", "甲", "嗯", "private", "走了")
             p.context.send_message.assert_not_awaited()
+
+    async def test_only_selected_session_can_start_a_new_topic(self):
+        p = self.plugin
+        self.config["followup"] = True
+        session = "demo:FriendMessage:A"
+        p._active_targets = {session}
+        p._private_last_user_msg = {session: time.time()}
+        p._recent_session_text = AsyncMock(return_value="他：差点赢了")
+        p._generate_private_followup = AsyncMock(return_value="差多少呀？")
+        writer = NS(append_message=AsyncMock())
+        p.context.conversation_manager = NS(
+            get_curr_conversation_id=AsyncMock(return_value="chat"),
+            create_event_writer=AsyncMock(return_value=writer),
+        )
+        p.context.send_message.return_value = True
+        self.ask.return_value = {
+            k: NS(probability=v) for k, v in {
+                "more": 0.1, "stop": 0.1, "curious": 0.8, "share": 0.1, "play": 0.1
+            }.items()
+        }
+        with patch("asyncio.sleep", new_callable=AsyncMock):
+            for other in ("demo:FriendMessage:B", "other:FriendMessage:A"):
+                await p._private_followup_flow("A", "甲", "可惜", other)
+            p.context.send_message.assert_not_awaited()
+            await p._private_followup_flow("A", "甲", "可惜", session)
+            self.assertEqual(p._generate_private_followup.await_args.kwargs["reason"], "curious")
+            writer.append_message.assert_awaited_once_with({"role": "assistant", "content": "差多少呀？"})
+            self.ask.return_value["stop"].probability = 0.98
+            await p._private_followup_flow("A", "甲", "晚安", session)
+            p.context.send_message.assert_awaited_once()
 
     async def test_relationship_accumulates_without_resetting(self):
         self.config["relationship"] = True
@@ -229,7 +260,7 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         p.context.send_message.assert_not_awaited()
 
         async def interrupted(**kwargs):
-            p._private_last_user_msg["A"] = time.time()
+            p._private_last_user_msg["demo:FriendMessage:A"] = time.time()
             return NS(completion_text="去玩呀")
 
         p.context.llm_generate.side_effect = interrupted
@@ -295,6 +326,14 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         self.ask.side_effect = TimeoutError()
         await p._proactive_private_check()
         p._send_proactive_to_private.assert_awaited_once()
+        self.ask.side_effect = None
+        self.ask.return_value["m1"].probability = 0.66
+        p.user_msg_store.get_recent = lambda uid, limit: [{"ts": time.time()}]
+        await p._proactive_private_check()
+        p._send_proactive_to_private.assert_awaited_once()
+        p._active_targets = set(p._private_targets)
+        await p._proactive_private_check()
+        self.assertEqual(p._send_proactive_to_private.await_count, 2)
 
     async def test_memory_filter_and_fallback(self):
         self.config["memory"] = True

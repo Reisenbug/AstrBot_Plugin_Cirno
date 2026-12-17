@@ -213,6 +213,12 @@
         "default": "",
         "hint": "每行一个完整私聊会话，格式为 平台ID:FriendMessage:用户ID。每十分钟检查一次，同一次空闲期间只主动联系一次。"
       },
+      "active_targets": {
+        "description": "更主动的私聊会话",
+        "type": "text",
+        "default": "",
+        "hint": "只对上方目标列表中同时填在这里的会话增强。一行一个 平台ID:FriendMessage:用户ID，留空关闭增强。开启 Decision 私聊判断后，可主动接话，空闲计时只看私聊。"
+      },
       "min_idle_hours": {
         "description": "最短空闲时间（小时）",
         "type": "int",

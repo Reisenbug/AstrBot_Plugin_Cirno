@@ -74,7 +74,7 @@ class CirnoDecisions:
             if all(0 <= score <= 1 for score in scores.values()):
                 return scores
         except Exception as exc:
-            action = "保持沉默" if feature == "contact" else "回退原逻辑"
+            action = "保持沉默" if feature in ("contact", "continue_chat") else "回退原逻辑"
             logger.warning(
                 f"[琪露诺 Decision] {feature} {action}：{type(exc).__name__}"
             )
@@ -145,7 +145,7 @@ class CirnoDecisions:
             if result[key] != "skip" or "记住" in e["msg"]
         ]
 
-    async def contact(self, uid, idle_seconds, recent, memories, scene):
+    async def contact(self, uid, idle_seconds, recent, memories, scene, *, active=False):
         state = self.state(uid)
         state.update({
             "当前时间": time.strftime("%Y-%m-%d %H:%M"),
@@ -160,6 +160,9 @@ class CirnoDecisions:
             "miss": "结合心情、关系和分别时长，琪露诺此刻真的很想念对方、会主动找他吗？仅仅关系好或刚聊过几小时不足以选是。",
             "share": "正在做的事与对方的具体兴趣或私聊有特别联系，值得她现在专门分享吗？日常状态或需要虚构新事件选否。",
         }
+        if active:
+            questions["miss"] = "结合亲近程度、心情和最近私聊，现在很想找对方聊一会儿吗？不必等到有大事，想念本身也可以是理由。"
+            questions["share"] = "此刻正在做的事有没有一个自己想和对方分享的小细节？不需要特别重大，不编造新经历。"
         for key in state["旧事"]:
             questions[key] = f"现在的处境或私聊是否自然勾起旧事 {key}，有具体理由现在找对方提起？仅仅记得、敏感隐私或重复刚聊过的内容选否。"
         result = await self.ask("contact", questions, state)
@@ -168,7 +171,7 @@ class CirnoDecisions:
         risk = result.pop("disturb")
         reason = max(["pending", *state["旧事"], "share", "miss"], key=result.get)
         score = result[reason]
-        send = risk < 0.35 and score >= 0.75
+        send = risk < 0.35 and score >= (0.6 if active else 0.75)
         logger.info(
             f"[琪露诺主动私聊] 打扰={risk:.2f} 动机={reason} 强度={score:.2f} 尝试开口={send}"
         )
@@ -181,6 +184,26 @@ class CirnoDecisions:
         if reason == "share":
             return f"想跟对方分享你正在做的事：{scene}。关联的私聊记录：\n{recent}"
         return f"此刻的情景让你想起一件旧事。情景：{scene}。旧事：{state['旧事'][reason]}"
+
+    async def continue_chat(self, uid, user_msg, reply, recent):
+        state = self.state(uid)
+        state.update({"最近私聊": recent, "对方说": user_msg[:400], "刚回了": reply[:400]})
+        questions = {
+            "stop": "对方正在忙、告别、要休息、要求停止，或者琪露诺刚问过问题、发出邀请，正在等对方回答吗？",
+            "curious": "对方刚透露的事情里，有哪个还没展开的具体细节让琪露诺忍不住想问吗？泛泛地问还有什么、重复问过的不算。",
+            "share": "结合刚才的私聊和琪露诺此刻的状态，她有自己的想法、感受或发现想主动分享吗？已经讲过的不算。",
+            "play": "对方这句明确在跟琪露诺玩猜谜、斗嘴、撒娇或逗她吗？分享自己的生活、比赛结果、问候及只有琪露诺自己在开玩笑都选否。",
+        }
+        scores = await self.ask("continue_chat", questions, state)
+        if not scores:
+            return None
+        stop = scores.pop("stop")
+        reason = max(scores, key=scores.get)
+        speak = stop < 0.4 and scores[reason] >= 0.55
+        logger.info(
+            f"[琪露诺私聊续话] 等待={stop:.2f} 动机={reason} 强度={scores[reason]:.2f} 尝试开口={speak}"
+        )
+        return reason if speak else None
 
     async def followup(self, uid, user_msg, reply):
         state = self.state(uid)

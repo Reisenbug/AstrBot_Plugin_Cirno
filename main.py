@@ -158,6 +158,9 @@ class Main(Star):
         private_cfg = config.get("private_chat_settings", {})
         self._enable_private_proactive = private_cfg.get("enable", False)
         self._private_targets = self._parse_private_targets(private_cfg.get("targets", ""))
+        self._active_targets = self._private_targets.keys() & self._parse_private_targets(
+            private_cfg.get("active_targets", "")
+        ).keys()
         self._private_min_idle = private_cfg.get("min_idle_hours", 24) * 3600
 
     async def initialize(self):
@@ -847,8 +850,8 @@ class Main(Star):
 
         user_msg_text = event.message_str or ""
         if event.session.message_type != MessageType.GROUP_MESSAGE:
-            self._private_last_user_msg[sender_id] = time.time()
-            old_task = self._private_followup_tasks.pop(sender_id, None)
+            self._private_last_user_msg[event.unified_msg_origin] = time.time()
+            old_task = self._private_followup_tasks.pop(event.unified_msg_origin, None)
             if old_task and not old_task.done():
                 old_task.cancel()
         if self._enable_core_memory:
@@ -1003,6 +1006,12 @@ class Main(Star):
             if is_close:
                 private_prompt += "和亲近的人说话更松弛，偶尔会流露真实感受。"
             reply_directives.append(private_prompt)
+        if (is_private and self._enable_private_proactive
+                and event.unified_msg_origin in self._active_targets):
+            req.system_prompt += (
+                "\n你也有自己想聊的。对他刚说的细节好奇就追问，想到好玩的就主动说，"
+                "也可以拉他一起闹。让他有接话的余地，不用每回都问，也别替他把话说完。"
+            )
         _snap("场景上下文")
 
         # 6b. 群里提到私聊时，附加该用户的私聊近况
@@ -1258,8 +1267,8 @@ class Main(Star):
 
         is_private_chat = event.session.message_type != MessageType.GROUP_MESSAGE
         if is_private_chat and self._enable_private_proactive:
-            self._private_last_user_msg[sender_id] = time.time()
-            old_task = self._private_followup_tasks.pop(sender_id, None)
+            self._private_last_user_msg[event.unified_msg_origin] = time.time()
+            old_task = self._private_followup_tasks.pop(event.unified_msg_origin, None)
             if old_task and not old_task.done():
                 old_task.cancel()
             task = self._spawn(
@@ -1269,7 +1278,7 @@ class Main(Star):
                 ),
                 "private_followup_flow",
             )
-            self._private_followup_tasks[sender_id] = task
+            self._private_followup_tasks[event.unified_msg_origin] = task
 
         if event.session.message_type == MessageType.GROUP_MESSAGE:
             platform_id = event.get_platform_id()
@@ -2290,24 +2299,28 @@ class Main(Star):
     ):
         try:
             sent_ts = time.time()
-            # 回完后趁热的小停顿（15~30秒随机）——模拟'话以为说完了又没忍住'那一下，
-            # 不是隔很久才想起（那是慢线的事）。期间对方先回复则跳过。
-            await asyncio.sleep(random.uniform(15, 30))
+            active = session_str in self._active_targets and self.decisions.enabled("followup")
+            await asyncio.sleep(random.uniform(8, 15) if active else random.uniform(15, 30))
 
             # 这期间对方又说话了 → 正常对话接管，不用主动续
-            last_user_ts = self._private_last_user_msg.get(user_id, 0)
+            last_user_ts = self._private_last_user_msg.get(session_str, 0)
             if last_user_ts > sent_ts:
                 return
 
             if self.quiet.is_muted(session_str, user_id):
                 return
             wants_more = None
-            if self.decisions.enabled("followup"):
+            reason = None
+            if active:
+                recent = await self._recent_session_text(session_str, max_turns=3)
+                reason = await self.decisions.continue_chat(user_id, user_msg, last_bot_reply, recent)
+                wants_more = bool(reason)
+            elif self.decisions.enabled("followup"):
                 wants_more = await self.decisions.followup(user_id, user_msg, last_bot_reply)
             if wants_more is None:
                 urge = self._speak_up_urge(user_id)
                 wants_more = urge >= 0.45 and random.random() <= urge
-            if not wants_more or self._private_last_user_msg.get(user_id, 0) > sent_ts:
+            if not wants_more or self._private_last_user_msg.get(session_str, 0) > sent_ts:
                 return
 
             reply_lower = last_bot_reply.lower()
@@ -2316,13 +2329,13 @@ class Main(Star):
             followup = await self._generate_private_followup(
                 user_id, user_name, last_bot_reply, session_str,
                 idle_seconds=time.time() - last_user_ts, is_farewell=is_farewell,
+                reason=reason,
             )
-            if (followup and self._private_last_user_msg.get(user_id, 0) <= sent_ts
+            if (followup and self._private_last_user_msg.get(session_str, 0) <= sent_ts
                     and not self.quiet.is_muted(session_str, user_id)):
                 try:
-                    msg = MessageChain().message(followup)
-                    await self.context.send_message(session_str, msg)
-                    logger.info(f"[私聊主动] 续话 {user_name}({user_id}): {followup[:30]}")
+                    if await self._send_private_text(session_str, followup):
+                        logger.info("[私聊主动] 已续话")
                 except Exception as e:
                     logger.error(f"[私聊主动] 发送失败: {e}")
                     return
@@ -2332,12 +2345,27 @@ class Main(Star):
         except Exception as e:
             logger.error(f"[私聊主动] flow 异常: {e}")
 
+    async def _send_private_text(self, session: str, text: str) -> bool:
+        if session not in self._active_targets:
+            return await self.context.send_message(session, MessageChain().message(text))
+        cm = self.context.conversation_manager
+        cid = await cm.get_curr_conversation_id(session)
+        if not cid or not await self.context.send_message(session, MessageChain().message(text)):
+            return False
+        try:
+            writer = await cm.create_event_writer(conversation_id=cid, unified_msg_origin=session)
+            await writer.append_message({"role": "assistant", "content": text})
+        except Exception as exc:
+            logger.warning(f"[私聊主动] 已发送但历史写入失败：{type(exc).__name__}")
+        return True
+
     async def _generate_private_followup(
         self, user_id: str, user_name: str, last_bot_reply: str, session_str: str,
         idle_seconds: float = 0.0, is_farewell: bool = False,
+        reason: str | None = None,
     ) -> str:
         try:
-            provider_id = self._chat_provider_id()
+            provider_id = self._chat_provider_id(umo=session_str) if reason else self._chat_provider_id()
         except Exception:
             return ""
 
@@ -2354,6 +2382,29 @@ class Main(Star):
             )
         else:
             recent_block = f"你刚才对他说了：「{last_bot_reply}」\n"
+
+        if reason:
+            persona = await self.context.persona_manager.get_default_persona_v3(umo=session_str)
+            impulse = {
+                "curious": "你对他提到的一个具体细节很好奇，想接着问。",
+                "share": "这让你也想说说自己的想法或此刻正在做的事。",
+                "play": "你还想接着刚才的玩笑逗他一下。",
+            }[reason]
+            resp = await self.context.llm_generate(
+                chat_provider_id=provider_id,
+                system_prompt="\n".join([
+                    (persona or {}).get("prompt") or "你是琪露诺。",
+                    self.mood_manager.get_prompt_injection(),
+                    self.state_manager.get_prompt_injection(),
+                    "你们在私聊。刚才那句已经发出去了，他还没回。只发一个新念头，简短自然。"
+                    "不要复述、催回复、虚构共同经历或写旁白。对方要忙、该等他回答或没新话就只输出「沉默」。",
+                ]),
+                prompt=f"{sender_prompt}\n{recent_block}\n{impulse}",
+            )
+            text = self._strip_roleplay(resp.completion_text or "") if resp else ""
+            if text.strip("。！.!？?「」\"' （）()\n") == "沉默" or text.strip() in last_bot_reply:
+                return ""
+            return text.strip()
 
         mins = int(idle_seconds // 60)
         if mins < 2:
@@ -2534,10 +2585,22 @@ class Main(Star):
 
         now = time.time()
         for session, user_id in self._private_targets.items():
-            records = self.user_msg_store.get_recent(user_id, limit=1)
-            if not records or self.quiet.is_muted(session, user_id):
+            if self.quiet.is_muted(session, user_id):
                 continue
-            last_ts = max(records[0]["ts"], self._private_last_user_msg.get(user_id, 0))
+            active = session in self._active_targets and self.decisions.enabled("followup")
+            last_ts = self._private_last_user_msg.get(session, 0)
+            if active and not last_ts:
+                cm = self.context.conversation_manager
+                cid = await cm.get_curr_conversation_id(session)
+                conv = await cm.get_conversation(session, cid) if cid else None
+                if not conv or not conv.updated_at:
+                    continue
+                last_ts = conv.updated_at
+            elif not active:
+                records = self.user_msg_store.get_recent(user_id, limit=1)
+                if not records:
+                    continue
+                last_ts = max(last_ts, records[0]["ts"])
             if now - last_ts < self._private_min_idle:
                 continue
             key = f"private_last_contact:{session}"
@@ -2560,7 +2623,7 @@ class Main(Star):
                     )
                     scene = CIRNO_STATES.get(self.state_manager.current_state, {}).get("label", "")
                     motivation = await self.decisions.contact(
-                        user_id, now - last_ts, recent, memories, scene
+                        user_id, now - last_ts, recent, memories, scene, active=active
                     )
                     if not motivation:
                         continue
@@ -2568,7 +2631,7 @@ class Main(Star):
                     await self._fetch_weather()
                     motivation = self._build_private_motivation(user_id)
                 if await self._send_proactive_to_private(session, user_id, motivation, last_ts):
-                    await self.put_kv_data(key, now)
+                    await self.put_kv_data(key, time.time())
                     logger.info("[琪露诺私聊] 已主动发送")
             except Exception:
                 logger.exception("[琪露诺私聊] 主动发送失败")
@@ -2657,12 +2720,15 @@ class Main(Star):
             text, _, _ = self.emotion.extract_inner(text)
         if not text or text.strip("。！.!？?「」\"' （）()\n") == "沉默":
             return
-        records = self.user_msg_store.get_recent(user_id, limit=1)
-        if not records or self.quiet.is_muted(session_str, user_id):
+        if self.quiet.is_muted(session_str, user_id):
             return
-        if max(records[0]["ts"], self._private_last_user_msg.get(user_id, 0)) > last_ts:
+        if self._private_last_user_msg.get(session_str, 0) > last_ts:
             return
-        return await self.context.send_message(session_str, MessageChain().message(text))
+        if session_str not in self._active_targets or not self.decisions.enabled("followup"):
+            records = self.user_msg_store.get_recent(user_id, limit=1)
+            if not records or records[0]["ts"] > last_ts:
+                return
+        return await self._send_private_text(session_str, text)
 
     _POKE_WINDOW = 1.5
     _POKE_COOLDOWN = 15
