@@ -74,8 +74,9 @@ class CirnoDecisions:
             if all(0 <= score <= 1 for score in scores.values()):
                 return scores
         except Exception as exc:
+            action = "保持沉默" if feature == "contact" else "回退原逻辑"
             logger.warning(
-                f"[琪露诺 Decision] {feature} 回退原逻辑：{type(exc).__name__}"
+                f"[琪露诺 Decision] {feature} {action}：{type(exc).__name__}"
             )
         return None
 
@@ -143,6 +144,43 @@ class CirnoDecisions:
             for key, e in zip(items, batch)
             if result[key] != "skip" or "记住" in e["msg"]
         ]
+
+    async def contact(self, uid, idle_seconds, recent, memories, scene):
+        state = self.state(uid)
+        state.update({
+            "当前时间": time.strftime("%Y-%m-%d %H:%M"),
+            "距上次互动小时": round(idle_seconds / 3600, 1),
+            "最近私聊": recent,
+            "正在做的事": scene,
+            "旧事": {f"m{i}": text for i, text in enumerate(memories)},
+        })
+        questions = {
+            "disturb": "现在主动私聊会打扰对方吗？考虑当地时间、对方的作息、忙碌和告别。对方要求别打扰、表示等自己来找、正在休息或有明确拒绝时选是。",
+            "pending": "最后私聊中是否有现在该接着聊的事？按私聊时间对照当前时间，已到点的提醒、约好回访或结果待揭晓选是。未到时间、已解决、普通闲聊选否。",
+            "miss": "结合心情、关系和分别时长，琪露诺此刻真的很想念对方、会主动找他吗？仅仅关系好或刚聊过几小时不足以选是。",
+            "share": "正在做的事与对方的具体兴趣或私聊有特别联系，值得她现在专门分享吗？日常状态或需要虚构新事件选否。",
+        }
+        for key in state["旧事"]:
+            questions[key] = f"现在的处境或私聊是否自然勾起旧事 {key}，有具体理由现在找对方提起？仅仅记得、敏感隐私或重复刚聊过的内容选否。"
+        result = await self.ask("contact", questions, state)
+        if not result:
+            return None
+        risk = result.pop("disturb")
+        reason = max(["pending", *state["旧事"], "share", "miss"], key=result.get)
+        score = result[reason]
+        send = risk < 0.35 and score >= 0.75
+        logger.info(
+            f"[琪露诺主动私聊] 打扰={risk:.2f} 动机={reason} 强度={score:.2f} 尝试开口={send}"
+        )
+        if not send:
+            return None
+        if reason == "pending":
+            return f"惦记着上次私聊没说完的事。不要预设结果。上次私聊记录：\n{recent}"
+        if reason == "miss":
+            return "有点想念对方了，想找对方待一会儿。"
+        if reason == "share":
+            return f"想跟对方分享你正在做的事：{scene}。关联的私聊记录：\n{recent}"
+        return f"此刻的情景让你想起一件旧事。情景：{scene}。旧事：{state['旧事'][reason]}"
 
     async def followup(self, uid, user_msg, reply):
         state = self.state(uid)

@@ -686,6 +686,18 @@ class RecallMemory:
             return ""
         return "【你想起的事】\n" + "\n".join(lines)
 
+    def recent_private_memories(self, uid: str) -> list[str]:
+        memories = []
+        for entry in reversed(self._summaries):
+            if entry.get("gid") != "" or entry.get("users") != [uid]:
+                continue
+            text = entry.get("text", "").strip()
+            if text:
+                memories.append(text[:180])
+            if len(memories) == 3:
+                break
+        return memories
+
     def get_buffer_entries(self) -> list[dict]:
         return list(self._buffer)
 

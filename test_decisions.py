@@ -224,6 +224,21 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         await p._proactive_private_check()
         p.context.send_message.assert_not_awaited()
         p.quiet.is_muted = lambda *args: False
+        p.context.llm_generate.return_value = NS(completion_text="「沉默」")
+        await p._proactive_private_check()
+        p.context.send_message.assert_not_awaited()
+
+        async def interrupted(**kwargs):
+            p._private_last_user_msg["A"] = time.time()
+            return NS(completion_text="去玩呀")
+
+        p.context.llm_generate.side_effect = interrupted
+        await p._proactive_private_check()
+        p.context.send_message.assert_not_awaited()
+        p.put_kv_data.assert_not_awaited()
+        p._private_last_user_msg.clear()
+        p.context.llm_generate.side_effect = None
+        p.context.llm_generate.return_value = NS(completion_text="去玩呀")
         await p._proactive_private_check()
         await p._proactive_private_check()
         p.context.send_message.assert_awaited_once()
@@ -232,6 +247,54 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
             records[0]["ts"] = time.time() - 4000
             await p._proactive_private_check()
         self.assertEqual(p.context.send_message.await_count, 2)
+
+    async def test_contact_uses_only_selected_private_memory(self):
+        p = self.plugin
+        self.config["followup"] = True
+        p._private_targets = {"demo:FriendMessage:A": "A"}
+        p._private_min_idle = 3600
+        p._private_last_user_msg = {}
+        p._enable_recall_memory = True
+        p.state_manager.maybe_transition = lambda: False
+        p.get_kv_data = AsyncMock(return_value=0)
+        p.user_msg_store.get_recent = lambda uid, limit: [{"ts": time.time() - 7200}]
+        p._send_proactive_to_private = AsyncMock(return_value=True)
+        p.recall_memory = RecallMemory(p)
+        p.recall_memory._summaries = [
+            {"gid": "", "users": ["A"], "text": "一起堆雪人"},
+            {"gid": "", "users": ["A"], "text": "上周下棋"},
+            {"gid": "G", "users": ["A"], "text": "群聊"},
+            {"gid": "", "users": ["B"], "text": "别人的私聊"},
+            {"gid": "", "users": ["A", "B"], "text": "混合记录"},
+        ]
+        conv = NS(updated_at=time.time() - 7200, history=json.dumps([
+            {"role": "tool", "content": "内部数据"},
+            {"role": "user", "content": "下雪了"},
+        ]))
+        p.context.conversation_manager = NS(
+            get_curr_conversation_id=AsyncMock(return_value="chat"),
+            get_conversation=AsyncMock(return_value=conv),
+        )
+        self.ask.return_value = {
+            k: NS(probability=v)
+            for k, v in {"disturb": 0.8, "pending": 0, "miss": 0.2,
+                         "share": 0.3, "m0": 0, "m1": 0.9}.items()
+        }
+        await p._proactive_private_check()
+        p._send_proactive_to_private.assert_not_awaited()
+        state = self.ask.await_args.args[1]
+        self.assertEqual(state["旧事"], {"m0": "上周下棋", "m1": "一起堆雪人"})
+        self.assertIn("更新于", state["最近私聊"])
+        self.assertNotIn("内部数据", state["最近私聊"])
+        self.ask.return_value["disturb"].probability = 0.1
+        await p._proactive_private_check()
+        p._send_proactive_to_private.assert_awaited_once()
+        motivation = p._send_proactive_to_private.await_args.args[2]
+        self.assertIn("堆雪人", motivation)
+        self.assertNotIn("下棋", motivation)
+        self.ask.side_effect = TimeoutError()
+        await p._proactive_private_check()
+        p._send_proactive_to_private.assert_awaited_once()
 
     async def test_memory_filter_and_fallback(self):
         self.config["memory"] = True

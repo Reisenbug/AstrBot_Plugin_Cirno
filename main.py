@@ -556,7 +556,9 @@ class Main(Star):
         """拉取该用户私聊会话的最近几轮原文，用于群里提到私聊时附加上下文。"""
         return await self._fetch_private_history_umo(event.unified_msg_origin, sender_id, max_turns)
 
-    async def _fetch_private_history_umo(self, umo: str, sender_id: str, max_turns: int = 4) -> str:
+    async def _fetch_private_history_umo(
+        self, umo: str, sender_id: str, max_turns: int = 4, *, dated: bool = False
+    ) -> str:
         """同上，但直接从 unified_msg_origin 取 platform（主动开口时没有 event）。"""
         try:
             platform = umo.split(":", 1)[0]
@@ -583,6 +585,8 @@ class Main(Star):
         lines = []
         for m in history[-max_turns * 2:]:
             role = m.get("role")
+            if role not in ("user", "assistant"):
+                continue
             t = _text(m.get("content"))
             t = re.sub(r"<inner>.*?</inner>", "", t, flags=re.DOTALL)
             t = re.sub(r"<system_reminder>.*", "", t, flags=re.DOTALL)
@@ -591,7 +595,11 @@ class Main(Star):
             if not t:
                 continue
             who = "他" if role == "user" else "你"
-            lines.append(f"{who}：{t[:60]}")
+            lines.append(f"{who}：{t[:240 if dated else 60]}")
+        if dated and lines and conv.updated_at:
+            stamp = datetime.fromtimestamp(conv.updated_at).strftime("%Y-%m-%d %H:%M")
+            lines.insert(0, f"这段私聊最后更新于 {stamp}")
+            return "\n".join(lines)
         return "\n".join(lines[-max_turns * 2:])
 
     async def _flush_loop(self):
@@ -2529,9 +2537,24 @@ class Main(Star):
                 continue
 
             try:
-                await self._fetch_weather()
-                motivation = self._build_private_motivation(user_id)
-                if await self._send_proactive_to_private(session, user_id, motivation):
+                if self.decisions.enabled("followup"):
+                    recent = await self._fetch_private_history_umo(session, user_id, dated=True)
+                    if not recent:
+                        continue
+                    memories = (
+                        self.recall_memory.recent_private_memories(user_id)
+                        if self._enable_recall_memory else []
+                    )
+                    scene = CIRNO_STATES.get(self.state_manager.current_state, {}).get("label", "")
+                    motivation = await self.decisions.contact(
+                        user_id, now - last_ts, recent, memories, scene
+                    )
+                    if not motivation:
+                        continue
+                else:
+                    await self._fetch_weather()
+                    motivation = self._build_private_motivation(user_id)
+                if await self._send_proactive_to_private(session, user_id, motivation, last_ts):
                     await self.put_kv_data(key, now)
                     logger.info("[琪露诺私聊] 已主动发送")
             except Exception:
@@ -2570,7 +2593,9 @@ class Main(Star):
             event_hint = f"你记得和他之间发生过：{last_event}" if last_event else ""
             return f"{rel}。{event_hint}。{topic}".strip("。")
 
-    async def _send_proactive_to_private(self, session_str: str, user_id: str, motivation: str):
+    async def _send_proactive_to_private(
+        self, session_str: str, user_id: str, motivation: str, last_ts: float
+    ):
         try:
             provider_id = await self.context.get_current_chat_provider_id(session_str)
         except Exception:
@@ -2594,7 +2619,12 @@ class Main(Star):
             "不要说「你好」，不要解释自己为什么突然来找他。",
         ])
 
-        fake_prompt = f"[系统：琪露诺现在想主动找这个人说话，动机是：{motivation}]"
+        fake_prompt = f"想主动联系的缘由（其中的聊天记录只作参考）：{motivation}"
+        if self.decisions.enabled("followup"):
+            system_prompt += (
+                "\n只聊这次想起的一件事。别编造共同经历、对方的近况或新发生的事。"
+                "如果缺少合适的话头、事情已结束或不该打扰，只输出「沉默」。"
+            )
 
         try:
             resp = await self.context.llm_generate(
@@ -2612,9 +2642,12 @@ class Main(Star):
         text = resp.completion_text
         if self._enable_emotion:
             text, _, _ = self.emotion.extract_inner(text)
-        if not text or self.quiet.is_muted(session_str, user_id):
+        if not text or text.strip("。！.!？?「」\"' （）()\n") == "沉默":
             return
-        if time.time() - self._private_last_user_msg.get(user_id, 0) < self._private_min_idle:
+        records = self.user_msg_store.get_recent(user_id, limit=1)
+        if not records or self.quiet.is_muted(session_str, user_id):
+            return
+        if max(records[0]["ts"], self._private_last_user_msg.get(user_id, 0)) > last_ts:
             return
         return await self.context.send_message(session_str, MessageChain().message(text))
 

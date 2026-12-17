@@ -7,7 +7,7 @@
         "description": "启用 Decision",
         "type": "bool",
         "default": false,
-        "hint": "按勾选功能把相关对话片段、心情或印象发给所选判断模型。失败时回到原逻辑。"
+        "hint": "按勾选功能把相关对话片段、心情或印象发给所选判断模型。失败时长期主动联系保持沉默，其余功能回到原逻辑。"
       },
       "provider_id": {
         "description": "Decision 模型",
@@ -39,11 +39,11 @@
         "hint": "0 表示不冷却，不影响 @ 和主动唤醒。"
       },
       "followup": {
-        "description": "2 · 私聊补话",
+        "description": "2 · 私聊补话与主动联系",
         "type": "bool",
         "default": false,
         "condition": {"enable": true},
-        "hint": "需启用主动私聊。对方没有接话时，判断琪露诺是否还有想说的。"
+        "hint": "需启用主动私聊。判断回复后是否补话。对配置的目标用户，空闲达标后结合最近私聊、个人回忆、心情和时间判断是否主动联系。长期联系判断失败时保持沉默。"
       },
       "relationship": {
         "description": "4 · 关系判断",
