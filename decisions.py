@@ -301,15 +301,15 @@ class CirnoDecisions:
             self.group_context.need_active_reply = self.original
         self.group_context = None
 
-    def participation(self, scores, rolled, cooling):
+    def participation(self, scores, rolled, cooling, recovery=1.0):
         if cooling:
             return "冷却", 0.0
-        if scores["closing"] >= 0.7:
-            return "收尾", 0.0
+        weight = self.weight
         desire = scores["desire"]
         about = scores["about_me"]
         continuation = scores["continuation"]
         if max(about, continuation) >= 0.7:
+            weight = min(1.0, weight * 1.5)
             if about >= continuation:
                 kind = "提及"
                 target = 0.75 + 0.2 * desire
@@ -321,8 +321,9 @@ class CirnoDecisions:
             target = scores["interest"] * (0.25 + 0.625 * desire)
         else:
             kind, target = "闲聊", 0.0
-        chance = self.weight * target + (1 - self.weight) * rolled
-        return kind, chance * (1 - scores["intrusion"])
+        weight *= recovery
+        chance = weight * target + (1 - weight) * rolled
+        return kind, chance * (1 - scores["intrusion"]) * (1 - 0.9 * scores["closing"])
 
     async def interject(self, event, rolled, records):
         umo = event.unified_msg_origin
@@ -332,10 +333,6 @@ class CirnoDecisions:
             return False
         now = time.monotonic()
         if now < self.next_reply.get(umo, 0):
-            return False
-        count, until = self.interjection_streaks.get(key, (0, 0))
-        repeated = count >= 2 and now < until
-        if repeated and not rolled:
             return False
         text = (event.message_str or "").strip()
         if not text and not rolled:
@@ -367,21 +364,22 @@ class CirnoDecisions:
                 return False
             now = time.monotonic()
             cooling = now < self.next_reply.get(umo, 0)
+            count, until = self.interjection_streaks.get(key, (0, 0))
+            recovery = 1.0
+            if count >= 2 and now < until:
+                recovery -= 0.75 * (until - now) / 60
             if scores is None:
                 kind, chance = "回退", float(rolled and not cooling)
             else:
                 if "琪露诺上一句" not in state:
                     scores["continuation"] = 0
-                kind, chance = self.participation(scores, rolled, cooling)
-            if repeated and chance > 0:
-                kind = "防互聊"
-                chance = 1 - scores["intrusion"] if scores else 1.0
+                kind, chance = self.participation(scores, rolled, cooling, recovery)
             accept = chance >= 1 or (chance > 0 and random.random() < chance)
             if scores and self.usage:
                 self.usage.add("interject", 尝试=int(accept), **{kind: 1})
             logger.info(
                 f"[琪露诺插嘴] 情境={kind} 合并={len(batch)} 评分={scores} "
-                f"随机={int(rolled)} 概率={chance:.2f} 开口={accept}"
+                f"随机={int(rolled)} 权重恢复={recovery:.2f} 概率={chance:.2f} 开口={accept}"
             )
             if accept:
                 self.next_reply[umo] = now + max(3, self.cooldown)

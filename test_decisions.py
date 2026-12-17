@@ -78,7 +78,7 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         original = self.group.need_active_reply
         await self.plugin._prepare_interjection(self.event)
         await self.plugin._prepare_interjection(self.event)
-        with patch("random.random", side_effect=[0.7, 0.30, 0.7, 0.28, 0]):
+        with patch("random.random", side_effect=[0.7, 0.43, 0.7, 0.42, 0]):
             self.assertFalse(await self.group.need_active_reply(self.event))
             self.assertTrue(await self.group.need_active_reply(self.event))
             self.assertEqual(self.event.get_extra("cirno_participation"), "提及")
@@ -125,9 +125,12 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.d.participation(scores, True, True), ("冷却", 0))
         scores["about_me"] = 1
         self.assertEqual(self.d.participation(scores, False, True), ("冷却", 0))
-        self.assertEqual(self.d.participation(scores, False, False), ("提及", 0.38))
+        self.assertAlmostEqual(self.d.participation(scores, False, False)[1], 0.57)
+        self.assertAlmostEqual(self.d.participation(scores, True, False, 0.25)[1], 0.9925)
+        scores["closing"] = 0.7
+        self.assertAlmostEqual(self.d.participation(scores, False, False)[1], 0.57 * 0.37)
         scores["closing"] = 1
-        self.assertEqual(self.d.participation(scores, True, False), ("收尾", 0))
+        self.assertAlmostEqual(self.d.participation(scores, False, False)[1], 0.057)
         scores["closing"] = 0
         scores["intrusion"] = 1
         self.assertEqual(self.d.participation(scores, True, False)[1], 0)
@@ -136,7 +139,7 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         self.d.cooldown = 15
         other = NS(**vars(self.event))
         other.get_sender_id = lambda: "C"
-        with patch("asyncio.sleep", new=AsyncMock()), patch("random.random", return_value=0), \
+        with patch("asyncio.sleep", new=AsyncMock()), patch("random.random", return_value=0.30), \
              patch("astrbot_plugin_cirno.decisions.time", monotonic=Mock()) as clock:
             async def attempt(t, event, rolled=False):
                 clock.monotonic.return_value = t
@@ -145,11 +148,12 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await attempt(100, self.event))
             self.assertFalse(await attempt(110, other, True))
             self.assertTrue(await attempt(120, self.event))
-            self.assertTrue(await attempt(140, other))
-            self.assertFalse(await attempt(160, self.event))
-            self.assertEqual(self.ask.await_count, 3)
-            self.assertTrue(await attempt(165, self.event, True))
-            self.assertTrue(await attempt(226, self.event))
+            self.assertTrue(await attempt(135, other))
+            self.assertFalse(await attempt(150, self.event))
+            self.assertEqual(self.ask.await_count, 4)
+            self.assertTrue(await attempt(160, self.event))
+            self.assertFalse(await attempt(180, self.event))
+            self.assertTrue(await attempt(220, self.event))
 
     async def test_continuation_uses_only_sent_group_text(self):
         self.event.is_private_chat = lambda: False
