@@ -1,4 +1,40 @@
 {
+  "image_settings": {
+    "description": "琪露诺画图（仅 AstrBot 管理员）",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "启用 /琪露诺画图 描述",
+        "type": "bool",
+        "default": false,
+        "hint": "仅发送命令中的描述给供应商，每次生成一张 1024×1024 图片，单独计费。"
+      },
+      "provider_id": {
+        "description": "复用 OpenAI 聊天供应商的密钥和代理",
+        "type": "string",
+        "_special": "select_provider",
+        "default": "",
+        "hint": "请选择支持 Images API 的 OpenAI 供应商。"
+      },
+      "model": {
+        "description": "生图模型",
+        "type": "string",
+        "default": "gpt-image-2"
+      },
+      "quality": {
+        "description": "画质",
+        "type": "string",
+        "options": ["low", "medium", "high"],
+        "default": "low"
+      },
+      "daily_limit": {
+        "description": "每天最多请求次数",
+        "type": "int",
+        "default": 3,
+        "hint": "设为 -1 不限次数，0 禁用。所有会话共享，按服务器本地日期重置。发起请求后即计次，超时和失败也计入。"
+      }
+    }
+  },
   "decision_settings": {
     "description": "Decision 智能判断",
     "type": "object",

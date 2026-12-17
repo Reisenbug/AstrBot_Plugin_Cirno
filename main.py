@@ -59,6 +59,7 @@ class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
+        self._draw_lock = asyncio.Lock()
         self.usage = Usage(self)
         self.decisions = CirnoDecisions(self, config.get("decision_settings", {}))
         self._relation_tasks: dict[str, asyncio.Task] = {}
@@ -2828,6 +2829,49 @@ class Main(Star):
         except Exception as exc:
             logger.warning(f"[琪露诺戳一戳] 生成失败：{type(exc).__name__}")
         return "你们商量好的吧！" if len(batch) > 1 else "嗯？"
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("琪露诺画图", alias={"/琪露诺画图"})
+    async def draw_image(self, event: AstrMessageEvent, prompt: GreedyStr):
+        """按描述生成一张图片，仅发送到当前会话。"""
+        cfg = self.config.get("image_settings", {})
+        prompt = prompt.strip()
+        if not cfg.get("enable"):
+            yield event.plain_result("画图未开启，请在琪露诺插件配置中启用。")
+            return
+        if not prompt:
+            yield event.plain_result("用法：/琪露诺画图 雾之湖的冬日清晨")
+            return
+        provider = self.context.get_provider_by_id(cfg.get("provider_id", ""))
+        client = getattr(provider, "client", None)
+        if not hasattr(client, "images"):
+            yield event.plain_result("请在画图配置里选择支持 Images API 的 OpenAI 供应商。")
+            return
+        if self._draw_lock.locked():
+            yield event.plain_result("上一张还在画，稍后再试。")
+            return
+        async with self._draw_lock:
+            quota = await self.get_kv_data("draw_quota", {}) or {}
+            today = time.strftime("%Y-%m-%d")
+            used = quota["used"] if quota.get("day") == today else 0
+            limit = cfg.get("daily_limit", 3)
+            if limit != -1 and used >= limit:
+                yield event.plain_result("今天的画图次数用完了。")
+                return
+            await self.put_kv_data("draw_quota", {"day": today, "used": used + 1})
+            try:
+                result = await client.with_options(timeout=180, max_retries=0).images.generate(
+                    model=cfg.get("model", "gpt-image-2"), prompt=prompt,
+                    size="1024x1024", quality=cfg.get("quality", "low"), n=1,
+                )
+                if not result.data or not result.data[0].b64_json:
+                    raise ValueError("missing image")
+                image = Image.fromBase64(result.data[0].b64_json)
+            except Exception as exc:
+                logger.warning(f"[琪露诺画图] {type(exc).__name__} HTTP {getattr(exc, 'status_code', None)}")
+                yield event.plain_result("画图失败，已计入今日次数，未自动重试。")
+                return
+        yield event.chain_result([image])
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("琪露诺用量")
