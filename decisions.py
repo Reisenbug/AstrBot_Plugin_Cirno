@@ -46,7 +46,7 @@ class CirnoDecisions:
         self.next_reply = {}
         self.pending = {}
         self.last_reply = {}
-        self.last_attempt = {}
+        self.interjection_streaks = {}
         self.group_context = None
 
     def enabled(self, feature):
@@ -302,6 +302,10 @@ class CirnoDecisions:
         self.group_context = None
 
     def participation(self, scores, rolled, cooling):
+        if cooling:
+            return "冷却", 0.0
+        if scores["closing"] >= 0.7:
+            return "收尾", 0.0
         desire = scores["desire"]
         about = scores["about_me"]
         continuation = scores["continuation"]
@@ -312,16 +316,12 @@ class CirnoDecisions:
             else:
                 kind = "接话"
                 target = 0.6 + 0.3 * desire
-            weight = min(1.0, self.weight * 2.5)
-        elif cooling:
-            return "冷却", 0.0
         elif scores["interest"] >= 0.65:
             kind = "兴趣"
             target = scores["interest"] * (0.25 + 0.625 * desire)
-            weight = self.weight
         else:
-            kind, target, weight = "闲聊", 0.0, self.weight
-        chance = weight * target + (1 - weight) * (rolled and not cooling)
+            kind, target = "闲聊", 0.0
+        chance = self.weight * target + (1 - self.weight) * rolled
         return kind, chance * (1 - scores["intrusion"])
 
     async def interject(self, event, rolled, records):
@@ -329,6 +329,13 @@ class CirnoDecisions:
         uid = str(event.get_sender_id())
         key = (umo, uid)
         if self.plugin.quiet.is_muted(umo, uid):
+            return False
+        now = time.monotonic()
+        if now < self.next_reply.get(umo, 0):
+            return False
+        count, until = self.interjection_streaks.get(key, (0, 0))
+        repeated = count >= 2 and now < until
+        if repeated and not rolled:
             return False
         text = (event.message_str or "").strip()
         if not text and not rolled:
@@ -350,10 +357,11 @@ class CirnoDecisions:
                 state["琪露诺上一句"] = last[1]
             scores = await self.ask("interject", {
                 "about_me": "当前发言人在谈论、评价或直接叫琪露诺本人吗？结合上下文辨认⑨、冰精等昵称，普通数字、转述和叫别人不算。",
+                "closing": "这只是对上一句的礼貌回应、互道晚安、重复叫名字或复读，没有新话题可接吗？第一次招呼、新问题或新邀请选否。",
                 "continuation": "当前消息在回答、追问或接琪露诺上一句的玩笑吗？只看话题相同不算，缺少依据选否。",
                 "interest": "话题和琪露诺的兴趣或经历有具体联系，或有她适合参与的公开邀请吗？",
                 "desire": "结合心情、状态、关系和话题，琪露诺自己想接这句话吗？",
-                "intrusion": "此刻开口会打扰别人吗？考虑对话是否排他、是否要求安静。没被@本身不算打扰。",
+                "intrusion": "此刻开口会打扰别人吗？正在对另一个人说话、要求安静时选是。没被@本身不算打扰。",
             }, state) if any(batch) else None
             if self.pending.get(key) is not batch or self.plugin.quiet.is_muted(umo, uid):
                 return False
@@ -365,8 +373,9 @@ class CirnoDecisions:
                 if "琪露诺上一句" not in state:
                     scores["continuation"] = 0
                 kind, chance = self.participation(scores, rolled, cooling)
-            if now < self.last_attempt.get(umo, 0):
-                kind, chance = "防连发", 0.0
+            if repeated and chance > 0:
+                kind = "防互聊"
+                chance = 1 - scores["intrusion"] if scores else 1.0
             accept = chance >= 1 or (chance > 0 and random.random() < chance)
             if scores and self.usage:
                 self.usage.add("interject", 尝试=int(accept), **{kind: 1})
@@ -375,8 +384,11 @@ class CirnoDecisions:
                 f"随机={int(rolled)} 概率={chance:.2f} 开口={accept}"
             )
             if accept:
-                self.last_attempt[umo] = now + 3
-                self.next_reply[umo] = now + self.cooldown
+                self.next_reply[umo] = now + max(3, self.cooldown)
+                self.interjection_streaks = {
+                    k: v for k, v in self.interjection_streaks.items() if v[1] > now
+                }
+                self.interjection_streaks[key] = (count + 1 if now < until else 1, now + 60)
                 event.set_extra("cirno_participation", kind)
             return accept
         finally:

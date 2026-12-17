@@ -58,7 +58,7 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         self.ask = p.context.decision.ask
         self.ask.return_value = {
             key: NS(probability=float(key in ("about_me", "desire")))
-            for key in ("about_me", "continuation", "interest", "desire", "intrusion")
+            for key in ("about_me", "continuation", "interest", "desire", "intrusion", "closing")
         }
         extras = {}
         self.event = NS(
@@ -78,12 +78,12 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         original = self.group.need_active_reply
         await self.plugin._prepare_interjection(self.event)
         await self.plugin._prepare_interjection(self.event)
-        with patch("random.random", side_effect=[0.7, 0.73, 0.7, 0.70, 0]):
+        with patch("random.random", side_effect=[0.7, 0.30, 0.7, 0.28, 0]):
             self.assertFalse(await self.group.need_active_reply(self.event))
             self.assertTrue(await self.group.need_active_reply(self.event))
             self.assertEqual(self.event.get_extra("cirno_participation"), "提及")
             self.assertFalse(await self.group.need_active_reply(self.event))
-        self.assertEqual(self.ask.await_count, 3)
+        self.assertEqual(self.ask.await_count, 2)
         self.assertEqual(self.ask.await_args.kwargs["provider_id"], "test")
         self.d.detach()
         self.assertEqual(self.group.need_active_reply, original)
@@ -117,15 +117,39 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
     def test_situations(self):
         self.d.weight = 0.4
         scores = dict(about_me=0, continuation=0, desire=1, intrusion=0, interest=0)
+        scores["closing"] = 0
         self.assertEqual(self.d.participation(scores, False, False), ("闲聊", 0))
         self.assertEqual(self.d.participation(scores, True, False), ("闲聊", 0.6))
         scores["interest"] = 1
         self.assertAlmostEqual(self.d.participation(scores, False, False)[1], 0.35)
         self.assertEqual(self.d.participation(scores, True, True), ("冷却", 0))
         scores["about_me"] = 1
-        self.assertEqual(self.d.participation(scores, False, True), ("提及", 0.95))
+        self.assertEqual(self.d.participation(scores, False, True), ("冷却", 0))
+        self.assertEqual(self.d.participation(scores, False, False), ("提及", 0.38))
+        scores["closing"] = 1
+        self.assertEqual(self.d.participation(scores, True, False), ("收尾", 0))
+        scores["closing"] = 0
         scores["intrusion"] = 1
-        self.assertEqual(self.d.participation(scores, True, True)[1], 0)
+        self.assertEqual(self.d.participation(scores, True, False)[1], 0)
+
+    async def test_repeated_interjections(self):
+        self.d.cooldown = 15
+        other = NS(**vars(self.event))
+        other.get_sender_id = lambda: "C"
+        with patch("asyncio.sleep", new=AsyncMock()), patch("random.random", return_value=0), \
+             patch("astrbot_plugin_cirno.decisions.time", monotonic=Mock()) as clock:
+            async def attempt(t, event, rolled=False):
+                clock.monotonic.return_value = t
+                return await self.d.interject(event, rolled, [])
+
+            self.assertTrue(await attempt(100, self.event))
+            self.assertFalse(await attempt(110, other, True))
+            self.assertTrue(await attempt(120, self.event))
+            self.assertTrue(await attempt(140, other))
+            self.assertFalse(await attempt(160, self.event))
+            self.assertEqual(self.ask.await_count, 3)
+            self.assertTrue(await attempt(165, self.event, True))
+            self.assertTrue(await attempt(226, self.event))
 
     async def test_continuation_uses_only_sent_group_text(self):
         self.event.is_private_chat = lambda: False
@@ -133,7 +157,6 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         await self.plugin.remember_group_line(self.event)
         self.ask.return_value["about_me"].probability = 0
         self.ask.return_value["continuation"].probability = 1
-        self.d.next_reply[self.event.unified_msg_origin] = time.monotonic() + 60
         with patch("random.random", return_value=0.2):
             self.assertTrue(await self.d.interject(self.event, False, []))
         self.assertEqual(self.ask.await_args.args[1]["琪露诺上一句"], "谁来？")
