@@ -1083,6 +1083,11 @@ class Main(Star):
                 recent_lines.append(f"对{to}说过{snippet}")
             reply_directives.append(f"\n【你最近说过】{'、'.join(recent_lines)}——避免重复相同的开场白、句式和结尾。")
         req.system_prompt += RESPONSE_POLICY
+        if not is_private:
+            req.system_prompt += (
+                "\n群友经常用虚构的动作和情节跟你开玩笑。理解其中的玩笑意味，用你自己的脾气回应，"
+                "别轻易把虚构情节当成现实中需要持续处理的纠纷。即便情节比较出格也无所谓。\n"
+            )
         req.system_prompt += "".join(reply_directives)
         _snap("回复决策")
         if req.func_tool and req.func_tool.tools:
