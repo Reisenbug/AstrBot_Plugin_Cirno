@@ -45,6 +45,7 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
         )
         p._enable_core_memory = True
         p.core_memory = NS(get_profile=lambda uid: self.profile)
+        p.user_msg_store = NS(get_recent=lambda uid, limit: [{"ts": time.time()}])
         p.quiet = NS(is_muted=lambda *args: False)
         p.state_manager = NS(current_state="play")
         p.mood_manager = NS(
@@ -137,18 +138,39 @@ class DecisionsTest(unittest.IsolatedAsyncioTestCase):
             await p._private_followup_flow("A", "甲", "嗯", "private", "走了")
             p.context.send_message.assert_not_awaited()
 
-    async def test_familiar_but_not_close(self):
+    async def test_relationship_accumulates_without_resetting(self):
         self.config["relationship"] = True
-        self.ask.return_value = {
-            k: NS(probability=v)
-            for k, v in zip(
-                ("熟悉", "喜欢", "信任", "戒备", "打趣"), (1, 0.2, 0.1, 0.9, 0)
-            )
-        }
+        self.plugin.user_msg_store.get_recent = lambda uid, limit: [
+            {"ts": i * 86400} for i in range(30)
+        ]
+        original = {"熟悉": 0.17, "喜欢": 0.2, "信任": 0.1, "戒备": 0.96, "打趣": 0}
+        self.profile["social_scores"] = original
+        self.ask.return_value = {k: NS(choice="same") for k in original}
+        await self.d.assess_relationship("A", "晚安", "晚安")
+        self.assertEqual(self.profile["social_scores"], {**original, "熟悉": 0.8})
+        self.ask.return_value["戒备"].choice = "gain"
+        self.ask.return_value["信任"].choice = "loss"
+        self.ask.return_value["喜欢"].choice = "down"
         await self.d.assess_relationship("A", "又来了", "别烦我")
+        expected = {"熟悉": 0.8, "喜欢": 0.18, "信任": 0.02, "戒备": 1, "打趣": 0}
+        self.assertEqual(self.profile["social_scores"], expected)
         self.assertFalse(self.plugin._feels_close("A"))
+        self.ask.side_effect = TimeoutError()
+        await self.d.assess_relationship("A", "嗯", "嗯")
+        self.assertEqual(self.profile["social_scores"], expected)
         self.config["relationship"] = False
         self.assertTrue(self.plugin._feels_close("A"))
+
+    async def test_same_day_chatter_does_not_compound(self):
+        self.config["relationship"] = True
+        self.plugin.user_msg_store.get_recent = lambda uid, limit: [{"ts": 0}] * 200
+        self.ask.return_value = {
+            k: NS(choice="same") for k in ("熟悉", "喜欢", "信任", "戒备", "打趣")
+        }
+        for _ in range(3):
+            await self.d.assess_relationship("A", "嗯", "嗯")
+        self.assertEqual(self.profile["social_scores"]["熟悉"], 0.05)
+        self.plugin.mark_dirty.assert_called_once_with("core")
 
     async def test_memory_filter_and_fallback(self):
         self.config["memory"] = True
