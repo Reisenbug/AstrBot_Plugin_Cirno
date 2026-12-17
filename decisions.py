@@ -6,6 +6,8 @@ from contextlib import nullcontext
 
 from astrbot.api import logger
 
+from .personal_emotion import PersonalEmotion
+
 RELATIONS = {
     "熟悉": "对对方习惯和经历的了解。得知新事实才增加，原有认识被推翻才减少，吵架不减。",
     "喜欢": "喜欢和对方相处、愿意亲近的程度。",
@@ -37,6 +39,7 @@ class CirnoDecisions:
         self.plugin = plugin
         self.usage = getattr(plugin, "usage", None)
         self.settings = settings
+        self.emotions = PersonalEmotion(self)
         self.provider_id = (settings.get("provider_id") or "").strip() or None
         self.weight = min(1.0, max(0.0, float(settings.get("weight", 0.3))))
         self.cooldown = max(0, int(settings.get("cooldown", 60)))
@@ -48,6 +51,14 @@ class CirnoDecisions:
 
     def enabled(self, feature):
         return self.settings.get("enable", False) and self.settings.get(feature, False)
+
+    def uses_emotion(self):
+        return self.enabled("emotion") and self.plugin._enable_emotion
+
+    def mood_prompt(self, uid):
+        if self.uses_emotion():
+            return self.emotions.prompt(uid)
+        return self.plugin.mood_manager.get_prompt_injection()
 
     async def _request(self, heads, state):
         service = self.plugin.context.decision
@@ -108,7 +119,7 @@ class CirnoDecisions:
         return {
             "角色": "琪露诺，爱玩、争强好胜的冰之妖精",
             "心情": mood["mood_label"],
-            "情绪": mood["feeling"],
+            "情绪": self.emotions.current(uid) if self.uses_emotion() else mood["feeling"],
             "状态": p.state_manager.current_state,
             "对发言人的印象": (profile or {}).get("relationship", ""),
             "关系倾向": self.relation(profile),

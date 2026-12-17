@@ -224,6 +224,7 @@ class Main(Star):
 
         if self._enable_emotion:
             await self.emotion.load()
+            self.decisions.emotions.records = await self.get_kv_data("personal_feelings", {}) or {}
         saved_seen = await self.get_kv_data("last_seen", None)
         if isinstance(saved_seen, dict):
             self._last_seen = {
@@ -542,6 +543,7 @@ class Main(Star):
         try:
             if "emotion" in dirty:
                 await self.emotion.save()
+                await self.put_kv_data("personal_feelings", self.decisions.emotions.snapshot())
             if "usage" in dirty:
                 await self.put_kv_data("usage_daily", self.usage.days)
             if "last_seen" in dirty:
@@ -908,9 +910,18 @@ class Main(Star):
 
         # 2. 状态机
         req.system_prompt += f"\n{self.state_manager.get_prompt_injection()}"
-        req.system_prompt += self.mood_manager.get_prompt_injection(
-            event.get_extra("cirno_test_mood"), event.get_extra("cirno_test_feeling")
-        )
+        test_mood = event.get_extra("cirno_test_mood")
+        test_feeling = event.get_extra("cirno_test_feeling")
+        if self.decisions.uses_emotion() and not (test_mood or test_feeling):
+            mood_prompt = event.get_extra("cirno_personal_mood")
+            if not mood_prompt:
+                mood_prompt = await self.decisions.emotions.assess(
+                    sender_id, user_msg_text, req.contexts, current_category
+                )
+                event.set_extra("cirno_personal_mood", mood_prompt)
+            req.system_prompt += mood_prompt
+        else:
+            req.system_prompt += self.mood_manager.get_prompt_injection(test_mood, test_feeling)
         req.system_prompt += self.situation.build_prompt(self._master_name())
         _snap("状态机")
 
@@ -1122,7 +1133,7 @@ class Main(Star):
         # 正向身份重锚：放在生成点最近处，对抗长上下文里早期人格指令的注意力衰减。
         req.system_prompt += "\n现在，就用琪露诺自己的语气、凭此刻的心情，说一句她会说的话。"
         _snap("身份重锚")
-        if self._enable_emotion:
+        if self._enable_emotion and not self.decisions.uses_emotion():
             req.system_prompt += self.emotion.build_rating_prompt()
         _snap("评分指令")
 
@@ -1253,11 +1264,11 @@ class Main(Star):
             self._append_trace(event, "TOOL CALLS", ", ".join(tool_calls))
 
         is_mood_test = bool(event.get_extra("cirno_test_mood") or event.get_extra("cirno_test_feeling"))
-        if self._enable_emotion and not is_mood_test:
+        if self._enable_emotion and not self.decisions.uses_emotion() and not is_mood_test:
             self.mood_manager.mark_feeling(feeling, intensity)
             self.mark_dirty("mood")
 
-        if self._enable_emotion and valence_shift is not None and not is_mood_test:
+        if self._enable_emotion and not self.decisions.uses_emotion() and valence_shift is not None and not is_mood_test:
             from .cirno_states import CIRNO_STATES
             cat = CIRNO_STATES.get(self.state_manager.current_state, {}).get("category", "")
             self.emotion.update_emotion(valence_shift, cat)
@@ -2424,7 +2435,7 @@ class Main(Star):
                 chat_provider_id=provider_id,
                 system_prompt="\n".join([
                     (persona or {}).get("prompt") or "你是琪露诺。",
-                    self.mood_manager.get_prompt_injection(),
+                    self.decisions.mood_prompt(user_id),
                     self.state_manager.get_prompt_injection(),
                     "你们在私聊。刚才那句已经发出去了，他还没回。只发一个新念头，简短自然。"
                     "不要复述、催回复、虚构共同经历或写旁白。对方要忙、该等他回答或没新话就只输出「沉默」。",
@@ -2718,6 +2729,7 @@ class Main(Star):
             base_system_prompt,
             PERSONA_CONTEXT,
             self.state_manager.get_prompt_injection(),
+            self.decisions.emotions.prompt(user_id) if self.decisions.uses_emotion() else "",
             sender_prompt,
             RESPONSE_POLICY,
             "\n你们在私聊，没有旁观者。你突然想找这个人说说话。"
@@ -3330,6 +3342,7 @@ class Main(Star):
         await self.put_kv_data("group_sessions", list(self._group_sessions))
         if self._enable_emotion:
             await self.emotion.save()
+            await self.put_kv_data("personal_feelings", self.decisions.emotions.snapshot())
         if self._enable_core_memory:
             await self.core_memory.save()
         if self._enable_recall_memory:

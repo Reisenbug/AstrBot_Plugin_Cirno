@@ -87,6 +87,13 @@
         "condition": {"enable": true},
         "hint": "需启用主动私聊。判断回复后是否补话。对配置的目标用户，空闲达标后结合最近私聊、个人回忆、心情和时间判断是否主动联系。长期联系判断失败时保持沉默。"
       },
+      "emotion": {
+        "description": "回复前判断琪露诺对当前发言人的情绪",
+        "type": "bool",
+        "condition": {"enable": true},
+        "default": false,
+        "hint": "需开启情绪系统。每轮回复前用 Decision 判断当前消息、最近对话和关系，替代原来的回复后判断。感受按人保存，强度每小时减半。"
+      },
       "relationship": {
         "description": "4 · 关系判断",
         "type": "bool",

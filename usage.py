@@ -9,6 +9,7 @@ import httpx
 
 
 LABELS = {
+    "emotion": "对话情绪",
     "interject": "群聊插嘴", "relationship": "关系变化", "memory": "记忆筛选",
     "followup": "补一句", "continue_chat": "私聊续话", "contact": "主动私聊",
     "search": "向量查询", "summary": "向量归档", "backfill": "向量补录",
