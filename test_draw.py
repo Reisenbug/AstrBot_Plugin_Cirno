@@ -40,6 +40,7 @@ class DrawTest(unittest.IsolatedAsyncioTestCase):
         return [v async for v in self.plugin.draw_image(event, prompt)][0]
 
     async def test_image_and_daily_quota(self):
+        self.plugin.config["image_settings"]["character_style"] = False
         self.store["draw_quota"] = {"day": "2000-01-01", "used": 1}
         image, = await self.draw()
         self.assertEqual(await image.convert_to_base64(), "YWJj")
@@ -50,6 +51,12 @@ class DrawTest(unittest.IsolatedAsyncioTestCase):
             "model": "gpt-image-2", "prompt": "snow at dawn", "quality": "low",
             "size": "1024x1024", "n": 1,
         })
+
+    async def test_default_style(self):
+        await self.draw("用水彩画一位撑伞的旅人")
+        prompt = json.loads(self.requests[0].content)["prompt"]
+        self.assertIn("同人幻想游戏", prompt)
+        self.assertTrue(prompt.endswith("用水彩画一位撑伞的旅人"))
 
     async def test_unlimited(self):
         self.plugin.config["image_settings"]["daily_limit"] = -1

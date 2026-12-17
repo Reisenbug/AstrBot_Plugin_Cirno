@@ -21,6 +21,12 @@
         "type": "string",
         "default": "gpt-image-2"
       },
+      "character_style": {
+        "description": "默认人物画风 · 早期日系同人游戏立绘",
+        "type": "bool",
+        "default": true,
+        "hint": "可直接修改插件目录里的 character_style.md，下次画图生效。关闭后只发送原始描述。"
+      },
       "quality": {
         "description": "画质",
         "type": "string",

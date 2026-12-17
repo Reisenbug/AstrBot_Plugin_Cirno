@@ -2851,6 +2851,9 @@ class Main(Star):
             yield event.plain_result("上一张还在画，稍后再试。")
             return
         async with self._draw_lock:
+            if cfg.get("character_style", True):
+                style = Path(__file__).with_name("character_style.md").read_text(encoding="utf-8")
+                prompt = f"{style.strip()}\n\n用户的画面要求（优先）\n{prompt}"
             quota = await self.get_kv_data("draw_quota", {}) or {}
             today = time.strftime("%Y-%m-%d")
             used = quota["used"] if quota.get("day") == today else 0
