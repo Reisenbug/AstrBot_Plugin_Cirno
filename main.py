@@ -6,6 +6,7 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
+from sys import maxsize
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import filter, AstrMessageEvent
@@ -18,6 +19,7 @@ from astrbot.core.star.filter.command import GreedyStr
 
 from .emotion import EmotionManager
 from .judgment import Judgment
+from .decisions import CirnoDecisions
 from .core_memory import CoreMemory
 from .jargon_filter import JargonStatisticalFilter
 from .meme_sender import MemeSelector
@@ -55,6 +57,8 @@ class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
+        self.decisions = CirnoDecisions(self, config.get("decision_settings", {}))
+        self._relation_tasks: dict[str, asyncio.Task] = {}
 
         state_cfg = config.get("state_settings", {})
         proactive_cfg = config.get("proactive_settings", {})
@@ -914,6 +918,12 @@ class Main(Star):
         # 3. 对话者身份 + 好感度（放在一起，让 LLM 先建立对"这个人"的完整认知）
         if self._enable_core_memory:
             req.system_prompt += self.core_memory.build_sender_prompt(sender_id, sender_nickname)
+            scores = self.decisions.relation(self.core_memory.get_profile(sender_id))
+            if scores:
+                feelings = {"熟悉": "很熟", "喜欢": "亲近", "信任": "信任", "戒备": "有戒心", "打趣": "想逗对方"}
+                labels = [label for key, label in feelings.items() if scores.get(key, 0) >= 0.65]
+                if labels:
+                    req.system_prompt += "\n关系感受：" + "、".join(labels)
             self.core_memory.record_interaction(sender_id)
         else:
             req.system_prompt += f"\n当前和你对话的人QQ号是{sender_id}，QQ昵称是「{sender_nickname}」。"
@@ -1261,7 +1271,7 @@ class Main(Star):
             task = self._spawn(
                 self._private_followup_flow(
                     sender_id, sender_name, bot_reply,
-                    event.unified_msg_origin
+                    event.unified_msg_origin, user_msg
                 ),
                 "private_followup_flow",
             )
@@ -1315,6 +1325,20 @@ class Main(Star):
                     self._spawn(self.core_memory.update_profile_via_llm(
                         sender_id, recent_summary, self.context, nickname=sender_name
                     ), "update_profile_via_llm")
+
+        if (self.decisions.enabled("relationship") and self._enable_core_memory
+                and self.core_memory.get_profile(sender_id) and not is_mood_test):
+            old = self._relation_tasks.get(sender_id)
+            if old:
+                old.cancel()
+            task = self._spawn(
+                self.decisions.assess_relationship(sender_id, user_msg, bot_reply), "relationship"
+            )
+            self._relation_tasks[sender_id] = task
+            task.add_done_callback(
+                lambda done: self._relation_tasks.pop(sender_id, None)
+                if self._relation_tasks.get(sender_id) is done else None
+            )
 
         if self._enable_meme:
             meme_path = self.meme_selector.select(bot_reply)
@@ -2121,6 +2145,18 @@ class Main(Star):
         else:
             logger.info("[琪露诺学习] 本次未发现新词")
 
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=maxsize - 1)
+    async def _prepare_interjection(self, event: AstrMessageEvent):
+        if not self.decisions.enabled("interject") or not self.decisions.weight:
+            return
+        if event.is_at_or_wake_command:
+            return
+        builtin = self.context.get_registered_star("astrbot")
+        group = getattr(getattr(builtin, "star_cls", None), "group_chat_context", None)
+        if group and hasattr(group, "need_active_reply"):
+            self.decisions.attach(group)
+            event.set_extra("cirno_interject", True)
+
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     async def _on_group_message_all(self, event: AstrMessageEvent):
         # 守约检查要在所有群生效，且不管她本来会不会开口——被盯的人一说话就得兑现。
@@ -2220,6 +2256,11 @@ class Main(Star):
         if not self._enable_core_memory:
             return False
         prof = self.core_memory.get_profile(user_id)
+        scores = self.decisions.relation(prof)
+        if scores:
+            return scores["喜欢"] >= 0.6 and scores["戒备"] < 0.5 and (
+                scores["熟悉"] >= 0.5 or scores["信任"] >= 0.6
+            )
         return bool(prof and prof.get("relationship"))
 
     def _speak_up_urge(self, user_id: str) -> float:
@@ -2235,7 +2276,8 @@ class Main(Star):
         return max(0.0, min(1.0, urge))
 
     async def _private_followup_flow(
-        self, user_id: str, user_name: str, last_bot_reply: str, session_str: str
+        self, user_id: str, user_name: str, last_bot_reply: str, session_str: str,
+        user_msg: str = "",
     ):
         try:
             sent_ts = time.time()
@@ -2248,10 +2290,15 @@ class Main(Star):
             if last_user_ts > sent_ts:
                 return
 
-            # 快续话闸门更严：只有情绪明显偏高（还悬着、收不住）才补一句，
-            # 平静时即便醒了也沉默，避免每次回完都追、变成机关枪。
-            urge = self._speak_up_urge(user_id)
-            if urge < 0.45 or random.random() > urge:
+            if self.quiet.is_muted(session_str, user_id):
+                return
+            wants_more = None
+            if self.decisions.enabled("followup"):
+                wants_more = await self.decisions.followup(user_id, user_msg, last_bot_reply)
+            if wants_more is None:
+                urge = self._speak_up_urge(user_id)
+                wants_more = urge >= 0.45 and random.random() <= urge
+            if not wants_more or self._private_last_user_msg.get(user_id, 0) > sent_ts:
                 return
 
             reply_lower = last_bot_reply.lower()
@@ -2261,7 +2308,8 @@ class Main(Star):
                 user_id, user_name, last_bot_reply, session_str,
                 idle_seconds=time.time() - last_user_ts, is_farewell=is_farewell,
             )
-            if followup:
+            if (followup and self._private_last_user_msg.get(user_id, 0) <= sent_ts
+                    and not self.quiet.is_muted(session_str, user_id)):
                 try:
                     msg = MessageChain().message(followup)
                     await self.context.send_message(session_str, msg)
@@ -2482,7 +2530,7 @@ class Main(Star):
 
             # 只主动找有印象的人（核心记忆里写下过"感觉"的），陌生人不去打扰
             prof = self.core_memory.get_profile(user_id) if self._enable_core_memory else None
-            if not prof or not prof.get("relationship"):
+            if not prof or not prof.get("relationship") or not self._feels_close(user_id):
                 continue
 
             # 生成动机：从群聊最近话题或状态取
@@ -3201,6 +3249,11 @@ class Main(Star):
         yield event.plain_result("\n".join(lines))
 
     async def terminate(self):
+        self.decisions.detach()
+        for task in self._relation_tasks.values():
+            task.cancel()
+        await asyncio.gather(*self._relation_tasks.values(), return_exceptions=True)
+        self._relation_tasks.clear()
         await self.judgment.aclose()
         if self._flush_task and not self._flush_task.done():
             self._flush_task.cancel()

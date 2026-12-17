@@ -1,4 +1,66 @@
 {
+  "decision_settings": {
+    "description": "Decision 智能判断",
+    "type": "object",
+    "items": {
+      "enable": {
+        "description": "启用 Decision",
+        "type": "bool",
+        "default": false,
+        "hint": "按勾选功能把相关对话片段、心情或印象发给所选判断模型。失败时回到原逻辑。"
+      },
+      "provider_id": {
+        "description": "Decision 模型",
+        "type": "string",
+        "_special": "select_provider_decision",
+        "condition": {"enable": true},
+        "default": "",
+        "hint": "留空使用 AstrBot 默认的 Decision 供应商。"
+      },
+      "interject": {
+        "description": "1 · 群聊主动插嘴",
+        "type": "bool",
+        "condition": {"enable": true},
+        "default": false,
+        "hint": "需开启框架的概率主动回复。每条符合条件的群聊文本都会参与判断，沿用框架白名单。"
+      },
+      "weight": {
+        "description": "插嘴时 Decision 的权重",
+        "type": "float",
+        "condition": {"enable": true, "interject": true},
+        "default": 0.3,
+        "hint": "0 到 1。默认 30% 模型概率 + 70% 框架随机结果（中为 1，未中为 0），再随机决定是否开口。"
+      },
+      "cooldown": {
+        "description": "同群插嘴冷却（秒）",
+        "type": "int",
+        "condition": {"enable": true, "interject": true},
+        "default": 60,
+        "hint": "0 表示不冷却，不影响 @ 和主动唤醒。"
+      },
+      "followup": {
+        "description": "2 · 私聊补话",
+        "type": "bool",
+        "default": false,
+        "condition": {"enable": true},
+        "hint": "需启用主动私聊。对方没有接话时，判断琪露诺是否还有想说的。"
+      },
+      "relationship": {
+        "description": "4 · 关系判断",
+        "type": "bool",
+        "default": false,
+        "condition": {"enable": true},
+        "hint": "结合核心记忆中的人物印象和互动判断熟悉、喜欢、信任、戒备与打趣意愿。"
+      },
+      "memory": {
+        "description": "5 · 记忆价值判断",
+        "type": "bool",
+        "default": false,
+        "condition": {"enable": true},
+        "hint": "压缩回忆前筛选互动，关注重要事实、关系变化、约定、未完的事和以后能接的梗。"
+      }
+    }
+  },
   "state_settings": {
     "description": "状态机设置",
     "type": "object",

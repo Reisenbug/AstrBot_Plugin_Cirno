@@ -238,9 +238,11 @@ class RecallMemory:
                     ], return_exceptions=True)
                 asyncio.create_task(_run_key_events())
             # 按会话(gid)分桶压缩，避免把不同群/私聊的人事糊成一段而张冠李戴
-            buckets: dict[str, list[dict]] = {}
+            buckets: dict[tuple[str, str], list[dict]] = {}
             for e in batch:
-                buckets.setdefault(e.get("gid", ""), []).append(e)
+                gid = e.get("gid", "")
+                scope = ("group", gid) if gid else ("private", e["uid"])
+                buckets.setdefault(scope, []).append(e)
             self._buffer = self._buffer[:-self._buffer_limit]
             for sub_batch in buckets.values():
                 asyncio.create_task(self._compress(sub_batch))
@@ -268,9 +270,16 @@ class RecallMemory:
             await self._compress_locked(batch)
 
     async def _compress_locked(self, batch: list[dict]):
-
+        decisions = getattr(self._plugin, "decisions", None)
+        if decisions and decisions.enabled("memory"):
+            batch = await decisions.select_memories(batch)
+            if not batch:
+                return
         conv_lines = []
         for e in batch:
+            if e.get("memory_kind") in ("plan", "open", "joke"):
+                hint = {"plan": "约定", "open": "还没结果的事", "joke": "以后能接的梗"}
+                conv_lines.append(f"【保留{hint[e['memory_kind']]}的原意，不编造结果】")
             conv_lines.append(f"{e['name']}：{e['msg']}")
             conv_lines.append(f"琪露诺：{e['reply']}")
         conversations = "\n".join(conv_lines)
