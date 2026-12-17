@@ -1,6 +1,8 @@
 import asyncio
 import random
 import time
+from collections import Counter
+from contextlib import nullcontext
 
 from astrbot.api import logger
 
@@ -33,6 +35,7 @@ MEMORY_TYPES = {
 class CirnoDecisions:
     def __init__(self, plugin, settings):
         self.plugin = plugin
+        self.usage = getattr(plugin, "usage", None)
         self.settings = settings
         self.provider_id = (settings.get("provider_id") or "").strip() or None
         self.weight = min(1.0, max(0.0, float(settings.get("weight", 0.3))))
@@ -43,6 +46,20 @@ class CirnoDecisions:
 
     def enabled(self, feature):
         return self.settings.get("enable", False) and self.settings.get(feature, False)
+
+    async def _request(self, heads, state):
+        service = self.plugin.context.decision
+        manager = getattr(service, "provider_manager", None)
+        if self.usage and manager:
+            from astrbot.core.provider.entities import ProviderType
+
+            provider = (
+                await manager.get_provider_by_id(self.provider_id)
+                if self.provider_id
+                else await manager.get_using_provider_async(ProviderType.DECISION)
+            )
+            self.usage.attach(provider)
+        return await service.ask(heads, state, provider_id=self.provider_id)
 
     async def ask(self, feature, questions, state):
         try:
@@ -59,19 +76,21 @@ class CirnoDecisions:
                     heads[name] = DecisionChoiceQuestion(instructions, options)
                 else:
                     heads[name] = DecisionBooleanQuestion(instructions)
-            answers = await asyncio.wait_for(
-                self.plugin.context.decision.ask(
-                    heads, state, provider_id=self.provider_id
-                ),
-                timeout=3 if feature == "interject" else 8,
-            )
-            if options:
-                choices = {key: answers[key].choice for key in heads}
-                if all(kind in options for kind in choices.values()):
+            with self.usage.track(feature) if self.usage else nullcontext():
+                answers = await asyncio.wait_for(
+                    self._request(heads, state),
+                    timeout=3 if feature == "interject" else 8,
+                )
+                if options:
+                    choices = {key: answers[key].choice for key in heads}
+                    if not all(kind in options for kind in choices.values()):
+                        raise ValueError("invalid choice")
+                    if self.usage:
+                        self.usage.add(feature, **Counter(choices.values()))
                     return choices
-                return None
-            scores = {key: answers[key].probability for key in heads}
-            if all(0 <= score <= 1 for score in scores.values()):
+                scores = {key: answers[key].probability for key in heads}
+                if not all(0 <= score <= 1 for score in scores.values()):
+                    raise ValueError("invalid score")
                 return scores
         except Exception as exc:
             action = "保持沉默" if feature in ("contact", "continue_chat") else "回退原逻辑"
@@ -172,6 +191,8 @@ class CirnoDecisions:
         reason = max(["pending", *state["旧事"], "share", "miss"], key=result.get)
         score = result[reason]
         send = risk < 0.35 and score >= (0.6 if active else 0.75)
+        if self.usage:
+            self.usage.add("contact", 尝试=int(send))
         logger.info(
             f"[琪露诺主动私聊] 打扰={risk:.2f} 动机={reason} 强度={score:.2f} 尝试开口={send}"
         )
@@ -200,6 +221,8 @@ class CirnoDecisions:
         stop = scores.pop("stop")
         reason = max(scores, key=scores.get)
         speak = stop < 0.4 and scores[reason] >= 0.55
+        if self.usage:
+            self.usage.add("continue_chat", 尝试=int(speak))
         logger.info(
             f"[琪露诺私聊续话] 等待={stop:.2f} 动机={reason} 强度={scores[reason]:.2f} 尝试开口={speak}"
         )
@@ -215,7 +238,12 @@ class CirnoDecisions:
             },
             state,
         )
-        return None if result is None else result["more"] >= 0.65
+        if result is None:
+            return None
+        more = result["more"] >= 0.65
+        if self.usage:
+            self.usage.add("followup", 尝试=int(more))
+        return more
 
     def attach(self, group_context):
         if group_context is self.group_context:
@@ -296,6 +324,8 @@ class CirnoDecisions:
                 interest = max(result["direct"], 0.5 * result["open"]) * result["want"]
                 chance = self.weight * interest + (1 - self.weight) * rolled
                 accept = random.random() < chance
+                if self.usage:
+                    self.usage.add("interject", 尝试=int(accept))
                 logger.info(
                     f"[琪露诺插嘴] 模型={interest:.2f} 随机={int(rolled)} 综合={chance:.2f} 开口={accept}"
                 )

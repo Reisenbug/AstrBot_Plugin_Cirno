@@ -2,6 +2,7 @@ import asyncio
 import math
 import time
 from collections import Counter
+from contextlib import nullcontext
 
 import jieba
 import jieba.posseg as pseg
@@ -120,6 +121,7 @@ def _bm25_score(query_kw: list[str], entry_kw: list[str], corpus_avg_len: float,
 class RecallMemory:
     def __init__(self, plugin, buffer_limit: int = 15, top_k: int = 3):
         self._plugin = plugin
+        self._usage = getattr(plugin, "usage", None)
         self._buffer_limit = buffer_limit
         self._top_k = top_k
         self._buffer: list[dict] = []
@@ -142,6 +144,8 @@ class RecallMemory:
         config = provider.provider_config
         self._vec_source = [provider.meta().id, config.get("embedding_model"), provider.get_dim()]
         self._embed_provider = provider
+        if self._usage:
+            self._usage.attach(provider)
 
     def _has_vector(self, entry: dict) -> bool:
         return bool(entry.get("vec")) and entry.get("vec_source") == self._vec_source
@@ -151,9 +155,10 @@ class RecallMemory:
         for start in range(0, len(pending), 16):
             batch = pending[start:start + 16]
             try:
-                vectors = await self._embed_provider.get_embeddings([e["text"] for e in batch])
-                if len(vectors) != len(batch) or not all(vectors):
-                    raise ValueError("incomplete embedding batch")
+                with self._usage.track("backfill") if self._usage else nullcontext():
+                    vectors = await self._embed_provider.get_embeddings([e["text"] for e in batch])
+                    if len(vectors) != len(batch) or not all(vectors):
+                        raise ValueError("incomplete embedding batch")
             except Exception as exc:
                 logger.warning(f"回忆向量补建失败，保留关键词检索，下次加载重试：{type(exc).__name__}")
                 return
@@ -336,7 +341,8 @@ class RecallMemory:
         vec = None
         if self._embed_provider:
             try:
-                vec = await self._embed_provider.get_embedding(summary_text)
+                with self._usage.track("summary") if self._usage else nullcontext():
+                    vec = await self._embed_provider.get_embedding(summary_text)
             except Exception as e:
                 logger.warning(f"回忆记忆：embedding 生成失败: {type(e).__name__}")
 
@@ -597,7 +603,8 @@ class RecallMemory:
 
         # Semantic path
         try:
-            query_vec = await self._embed_provider.get_embedding(query)
+            with self._usage.track("search") if self._usage else nullcontext():
+                query_vec = await self._embed_provider.get_embedding(query)
         except Exception as e:
             logger.warning(f"回忆向量查询失败，降级到BM25: {type(e).__name__}")
             return self.search(query, current_user_id, top_k, current_group_id)

@@ -21,6 +21,7 @@ from astrbot.core.star.filter.command import GreedyStr
 from .emotion import EmotionManager
 from .judgment import Judgment
 from .decisions import CirnoDecisions
+from .usage import Usage
 from .core_memory import CoreMemory
 from .jargon_filter import JargonStatisticalFilter
 from .meme_sender import MemeSelector
@@ -58,6 +59,7 @@ class Main(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
+        self.usage = Usage(self)
         self.decisions = CirnoDecisions(self, config.get("decision_settings", {}))
         self._relation_tasks: dict[str, asyncio.Task] = {}
 
@@ -164,6 +166,7 @@ class Main(Star):
         self._private_min_idle = private_cfg.get("min_idle_hours", 24) * 3600
 
     async def initialize(self):
+        self.usage.days = await self.get_kv_data("usage_daily", {}) or {}
         import jieba
         await asyncio.get_event_loop().run_in_executor(None, jieba.lcut, "预热")
         logger.info("jieba 分词已预热")
@@ -537,6 +540,8 @@ class Main(Star):
         try:
             if "emotion" in dirty:
                 await self.emotion.save()
+            if "usage" in dirty:
+                await self.put_kv_data("usage_daily", self.usage.days)
             if "last_seen" in dirty:
                 await self.put_kv_data("last_seen", self._last_seen)
             if "recall" in dirty:
@@ -2825,6 +2830,11 @@ class Main(Star):
         return "你们商量好的吧！" if len(batch) > 1 else "嗯？"
 
     @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("琪露诺用量")
+    async def usage_report(self, event: AstrMessageEvent, day: str = ""):
+        yield event.plain_result(self.usage.report(day or time.strftime("%Y-%m-%d")))
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("琪露诺诊断")
     async def debug_stuck(self, event: AstrMessageEvent):
         snap = self._collect_diagnostics()
@@ -3239,6 +3249,8 @@ class Main(Star):
         if self._embedding_task:
             self._embedding_task.cancel()
             await asyncio.gather(self._embedding_task, return_exceptions=True)
+        self.usage.detach()
+        await self.put_kv_data("usage_daily", self.usage.days)
         await self.put_kv_data("state_data", self.state_manager.to_dict())
         await self.put_kv_data("mood_data", self.mood_manager.to_dict())
         await self.put_kv_data("promises", self.promises.to_list())
