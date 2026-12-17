@@ -12,6 +12,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
+from astrbot.core.agent.message import TextPart
 from astrbot.core.message.components import Image, Poke
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.platform.message_type import MessageType
@@ -1094,6 +1095,14 @@ class Main(Star):
             req.system_prompt += self.emotion.build_rating_prompt()
         _snap("评分指令")
 
+        rhythm = (
+            "<system_reminder>QQ 里一行是一条消息。按这轮的语气排版："
+            "一口气说完的放同一行；若说出口才反应过来、改口或突然发现什么，"
+            "在那个停顿处按回车另发一条。别为了分条加戏。忽略历史消息的排版。</system_reminder>"
+        )
+        if not any(getattr(part, "text", None) == rhythm for part in req.extra_user_content_parts):
+            req.extra_user_content_parts.append(TextPart(text=rhythm).mark_as_temp())
+
         total = len(req.system_prompt or "")
         block_str = " | ".join(f"{lbl}:{n}" for lbl, n in _pb)
 
@@ -1121,6 +1130,7 @@ class Main(Star):
         parts = [
             f"=== 体检：总长 {total} 字符，{len(_pb)} 块 ===\n{block_str}",
             f"\n=== SYSTEM PROMPT ===\n{req.system_prompt}",
+            f"\n=== 临时分段提醒（不存入会话历史） ===\n{rhythm}",
         ]
         if req.contexts:
             parts.append(f"\n=== CONTEXTS ({len(req.contexts)} turns) ===")
